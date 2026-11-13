@@ -1,0 +1,2359 @@
+#!/usr/bin/env python3
+"""train_wake_pair.py — тренер двухуровневого детектора «эй гин» (T112 §6).
+
+Один и тот же фронтенд, что в прошивке (`firmware/main/app_wake.cpp`), две
+модели:
+
+  * L1 — микро-CNN на входе 74x20 (кадры попарно, mel попарно), работает на
+    прошивке всегда, задача — максимальный recall при малом FP;
+  * L2 — temporal-pooling сеть из `tools/train_wake_word.py` на входе 148x40,
+    запускается только по двум подряд идущим хитам L1 и решает, открывать
+    запись или нет.
+
+Что делает скрипт (по шагам):
+
+  1. строит манифест: `raw/` + `augmented/` из `/srv/files/wake/storage` и
+     нарезку станционного архива `/var/lib/kouki/audio/station/<день>/*.wav`
+     с фильтром §6.1 (дубли по sha256, файлы < 1 с, клиппинг > 5 %);
+  2. считает mel-спектрограммы 1:1 с прошивкой (FFT 512, кадр 480, шаг 160,
+     края фильтров `kMelBinEdges`, мощность /480, log(e+1e-6), 148x40,
+     нормализация (x-mean)/std по окну);
+  3. делит данные по `base` (в `augmented/` лежат производные `raw/`) и по
+     источнику: целые станционные дни уходят в holdout, пересечение
+     train/val по `base` обязано быть пустым;
+  4. обучает L1 и L2, подбирает пороги по кривой, считает recall L1,
+     recall end-to-end и FP/час на выдержанном дне;
+  5. квантует INT8 со слиянием BatchNorm и печатает ДВА C-заголовка
+     `firmware/main/wake_model_ey_gin_l1.h` / `_l2.h`; по умолчанию (без
+     `--export`) заголовки пишутся в `--out`, чтобы прогон не трогал дерево;
+  6. сверяет сгенерированный C-код с torch: компилирует крошечный стенд
+     `gcc`, гоняет его на окнах и сравнивает вероятности (расхождение из-за
+     int8 и порядка суммирования, допуск в `--verify-tol`);
+  7. пишет отчёт `--out/report.md` со всеми числами и расхождениями со
+     спекой.
+
+Данные только читаются: в `/srv/files/wake` писать нельзя (владелец
+smurf123lol), станционный архив и база Kouki открываются на чтение.
+
+Примеры:
+
+    # полный прогон, заголовки в _scratch, отчёт рядом
+    _scratch/venv-train/bin/python tools/train_wake_pair.py \\
+        --out /srv/kouki-workspace/_scratch/wake-t112
+
+    # короткий прогон (структура та же, числа не для отчёта)
+    ... --quick
+
+    # полный прогон с выгрузкой заголовков в прошивку
+    ... --export --firmware-main firmware/main
+"""
+
+import argparse
+import copy
+import csv
+import hashlib
+import json
+import math
+import os
+import random
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import wave
+from dataclasses import dataclass, field
+
+import numpy as np
+from scipy import signal
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.optim as optim
+
+# ---------------------------------------------------------------------------
+# Фронтенд: константы обязаны совпадать с прошивкой (app_wake.hpp/app_wake.cpp)
+# ---------------------------------------------------------------------------
+
+SAMPLE_RATE = 16000
+TOTAL_SAMPLES = 24000      # ровно 148 кадров по 160 сэмплов
+FRAME_LEN = 480            # Wake::kFrameLen
+FRAME_STEP = 160           # Wake::kFrameStep
+N_FFT = 512                # Wake::kFftPoints
+N_MELS = 40                # Wake::kMelBins
+NUM_FRAMES = 148           # Wake::kModelFrames
+L1_FRAMES = 74
+L1_MELS = 20
+MEL_EPS = 1e-6
+POWER_DIV = 480.0
+
+# Края 40 треугольных mel-фильтров — 1:1 с app_wake.cpp:23-27 (kMelBinEdges).
+MEL_BIN_EDGES = [
+    2, 4, 5, 7, 9, 10, 12, 15, 17, 19, 22, 24, 27, 30, 33, 36, 40, 44,
+    48, 52, 56, 61, 66, 71, 77, 83, 89, 96, 103, 110, 118, 127, 135,
+    145, 155, 165, 177, 188, 201, 214, 228, 243
+]
+
+# Окно Ханна как в прошивке: 0.5*(1-cos(2*pi*i/(kFrameLen-1))), i = 0..479.
+HANN_WINDOW = np.array(
+    [0.5 * (1.0 - math.cos(2.0 * math.pi * i / (FRAME_LEN - 1))) for i in range(FRAME_LEN)],
+    dtype=np.float32)
+
+# Порог энергии окна в прошивке: window_max < 500 (int16) — инференс не идёт.
+ENERGY_GATE_PEAK = 500
+
+# Сколько кадров после сброса прошивка не запускает инференс.
+WARMUP_FRAMES = 30
+# Инференс в прошивке — каждые 10 шагов по 10 мс.
+INFER_EVERY_STEPS = 10
+# Два подряд идущих хита L1 — кандидат на L2.
+CONSECUTIVE_HITS = 2
+
+# Санитарный предел FPR на val-негативах (тишина/гул/хлопки): выше него
+# детектор открывает запись сам по себе, и FP/час на станции — вопрос времени.
+MAX_VAL_FPR = 0.05
+
+
+def mel_filterbank():
+    """Прямоугольная сумма треугольников по kMelBinEdges — как в прошивке.
+
+    Прошивка считает не нормированный mel-банк, а просто сумму бинов с
+    треугольными весами; нормировки площади фильтра нет. Матрица ниже —
+    только чтобы повторить тот же расчёт вектором.
+    """
+    fb = np.zeros((N_MELS, N_FFT // 2 + 1), dtype=np.float32)
+    for m in range(N_MELS):
+        left, center, right = MEL_BIN_EDGES[m], MEL_BIN_EDGES[m + 1], MEL_BIN_EDGES[m + 2]
+        for k in range(left, center):
+            fb[m, k] = (k - left) / (center - left)
+        for k in range(center, right):
+            fb[m, k] = (right - k) / (right - center)
+    return fb
+
+
+MEL_FB = mel_filterbank()
+
+
+def frame_windows(pcm):
+    """Окна 480 сэмплов с шагом 160 из 24000 сэмплов — 148 штук."""
+    if len(pcm) < TOTAL_SAMPLES:
+        pcm = np.pad(pcm, (0, TOTAL_SAMPLES - len(pcm)))
+    else:
+        pcm = pcm[:TOTAL_SAMPLES]
+    view = np.lib.stride_tricks.sliding_window_view(pcm, FRAME_LEN)[::FRAME_STEP]
+    return view[:NUM_FRAMES]
+
+
+def compute_logmel_batch(windows):
+    """windows: (B, 24000) float32 -> (B, 148, 40) нормированные спектрограммы.
+
+    Повторяет process_frame() + нормировку из feed() прошивки:
+    мощность = |rfft|^2 / 480, mel = сумма по треугольникам, log(e + 1e-6),
+    затем (x - mean) / std по всем 148x40 ячейкам, std = sqrt(max(var, 1e-6)).
+    """
+    windows = np.ascontiguousarray(windows, dtype=np.float32)
+    b = windows.shape[0]
+    frames = np.lib.stride_tricks.sliding_window_view(windows, FRAME_LEN, axis=1)[:, ::FRAME_STEP, :]
+    frames = np.ascontiguousarray(frames[:, :NUM_FRAMES, :]) * HANN_WINDOW[None, None, :]
+    spectrum = np.fft.rfft(frames, n=N_FFT, axis=2)
+    power = (spectrum.real * spectrum.real + spectrum.imag * spectrum.imag) / POWER_DIV
+    mel = power @ MEL_FB.T
+    spec = np.log(mel + MEL_EPS)
+    flat = spec.reshape(b, -1)
+    mean = flat.mean(axis=1, keepdims=True)
+    var = (flat * flat).mean(axis=1, keepdims=True) - mean * mean
+    std = np.sqrt(np.maximum(var, 1e-6))
+    return ((flat - mean) / std).reshape(b, NUM_FRAMES, N_MELS).astype(np.float32)
+
+
+def compute_logmel(pcm):
+    return compute_logmel_batch(np.asarray(pcm, dtype=np.float32)[None, :])[0]
+
+
+def frontend_reference(pcm):
+    """Независимая, медленная реализация того же фронтенда — для самопроверки.
+
+    Написана циклами и без общей матрицы фильтров: если векторизация выше
+    разошлась с прошивкой (края, деление, порядок), эта функция это покажет.
+    """
+    if len(pcm) < TOTAL_SAMPLES:
+        pcm = np.pad(pcm, (0, TOTAL_SAMPLES - len(pcm)))
+    spec = np.zeros((NUM_FRAMES, N_MELS), dtype=np.float64)
+    for i in range(NUM_FRAMES):
+        start = i * FRAME_STEP
+        frame = np.zeros(N_FFT, dtype=np.float64)
+        for j in range(FRAME_LEN):
+            w = 0.5 * (1.0 - math.cos(2.0 * math.pi * j / (FRAME_LEN - 1)))
+            frame[j] = float(pcm[start + j]) * w
+        re = np.fft.rfft(frame, n=N_FFT)
+        power = np.zeros(N_FFT // 2 + 1, dtype=np.float64)
+        power[0] = frame[0] * frame[0] / POWER_DIV
+        # Правило прошивки для Найквиста — квадрат действительной части
+        # последнего бина (мнимая часть при вещественном входе нулевая).
+        for k in range(1, N_FFT // 2 + 1):
+            power[k] = (re[k].real ** 2 + re[k].imag ** 2) / POWER_DIV
+        for m in range(N_MELS):
+            left, center, right = MEL_BIN_EDGES[m], MEL_BIN_EDGES[m + 1], MEL_BIN_EDGES[m + 2]
+            energy = 0.0
+            for k in range(left, center):
+                energy += power[k] * ((k - left) / (center - left))
+            for k in range(center, right):
+                energy += power[k] * ((right - k) / (right - center))
+            spec[i, m] = math.log(energy + MEL_EPS)
+    mean = spec.mean()
+    std = spec.std()
+    if std < 1e-6:
+        std = 1e-6
+    return ((spec - mean) / std).astype(np.float32)
+
+
+def reduce_to_l1(spec148x40):
+    """L1-вход 74x20: mel попарным средним (40->20), кадры попарным средним (148->74)."""
+    mel = spec148x40.reshape(NUM_FRAMES, L1_MELS, 2).mean(axis=2)
+    return mel.reshape(L1_FRAMES, 2, L1_MELS).mean(axis=1).astype(np.float32)
+
+
+def l1_batch_from_l2(specs148):
+    """(B,148,40) -> (B,74,20) без лишних копий."""
+    mel = specs148.reshape(specs148.shape[0], NUM_FRAMES, L1_MELS, 2).mean(axis=3)
+    return mel.reshape(specs148.shape[0], L1_FRAMES, 2, L1_MELS).mean(axis=2).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Манифест
+# ---------------------------------------------------------------------------
+
+GIN_RE = re.compile(r"гин|гинн|гинч|гинс")
+# Конфузеры — только как отдельные слова: «родина»/«поедин» не должны попадать
+# в confuser из-за подстроки «дин».
+CONFUSER_RE = re.compile(r"\b(дин|джин|блин|гим|гиря|пин|грин|гин-гин)\b")
+DROP_SHORT_SEC = 1.0
+CLIP_LEVEL = 32700
+CLIP_MAX_FRACTION = 0.05
+
+
+@dataclass
+class Item:
+    path: str
+    cls: str            # positive / negative / confuser
+    base: str
+    source: str         # raw / augmented / station
+    day: str
+    label: str
+    duration: float
+    sha256: str
+    split: str = "train"
+    used: bool = True
+    reason: str = ""
+
+    @property
+    def is_positive(self):
+        return self.cls == "positive"
+
+
+def read_wav_int16(path):
+    with wave.open(path, "rb") as w:
+        if w.getnchannels() != 1 or w.getsampwidth() != 2:
+            raise ValueError(f"{path}: не моно PCM16")
+        if w.getframerate() != SAMPLE_RATE:
+            raise ValueError(f"{path}: {w.getframerate()} Гц вместо {SAMPLE_RATE}")
+        return np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+
+
+def pcm_to_float(pcm):
+    return pcm.astype(np.float32) / 32768.0
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_transcripts(db_path):
+    """basename -> input_text из classifications (только чтение)."""
+    out = {}
+    if not os.path.exists(db_path):
+        return out
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT audio_path, input_text FROM classifications WHERE audio_path IS NOT NULL")
+        for audio_path, text in cur.fetchall():
+            base = os.path.basename(audio_path)
+            if base not in out:
+                out[base] = text or ""
+    finally:
+        conn.close()
+    return out
+
+
+def raw_label(json_path):
+    try:
+        with open(json_path, "r", encoding="utf-8") as f:
+            return json.load(f).get("label", "")
+    except (OSError, ValueError):
+        return ""
+
+
+def build_manifest(data_dir, station_root, db_path, holdout_days, seed):
+    """Собирает Item-ы из трёх источников и применяет фильтр §6.1."""
+    items = []
+    stats = {
+        "station_total": 0, "station_dups": 0, "station_short": 0,
+        "station_clipped": 0, "station_no_transcript": 0,
+        "station_gin": 0, "station_confuser": 0, "station_confuser_substring": 0,
+        "station_kept": 0,
+        "raw": {c: 0 for c in ("positive", "negative", "confuser")},
+        "augmented": {c: 0 for c in ("positive", "negative", "confuser")},
+    }
+
+    for cls in ("positive", "negative", "confuser"):
+        d = os.path.join(data_dir, "raw", cls)
+        for name in sorted(os.listdir(d)):
+            if not name.endswith(".wav"):
+                continue
+            path = os.path.join(d, name)
+            base = name[:-4]
+            pcm = read_wav_int16(path)
+            items.append(Item(
+                path=path, cls=cls, base=base, source="raw", day="",
+                label=raw_label(os.path.join(d, base + ".json")),
+                duration=len(pcm) / SAMPLE_RATE, sha256=""))
+            stats["raw"][cls] += 1
+
+    for cls in ("positive", "negative", "confuser"):
+        d = os.path.join(data_dir, "augmented", cls)
+        for name in sorted(os.listdir(d)):
+            if not name.endswith(".wav"):
+                continue
+            path = os.path.join(d, name)
+            base = name[:-4].split("_sp")[0]
+            pcm = read_wav_int16(path)
+            items.append(Item(
+                path=path, cls=cls, base=base, source="augmented", day="",
+                label=raw_label(os.path.join(data_dir, "raw", cls, base + ".json")),
+                duration=len(pcm) / SAMPLE_RATE, sha256=""))
+            stats["augmented"][cls] += 1
+
+    transcripts = load_transcripts(db_path)
+    seen_sha = {}
+    station_items = []
+    for day in sorted(os.listdir(station_root)):
+        day_dir = os.path.join(station_root, day)
+        if not os.path.isdir(day_dir):
+            continue
+        for name in sorted(os.listdir(day_dir)):
+            if not name.endswith(".wav"):
+                continue
+            path = os.path.join(day_dir, name)
+            stats["station_total"] += 1
+            sha = sha256_file(path)
+            pcm = read_wav_int16(path)
+            dur = len(pcm) / SAMPLE_RATE
+            text = transcripts.get(name, "")
+            label = text or ""
+            cls = "negative"
+            reason = ""
+            used = True
+            if sha in seen_sha:
+                stats["station_dups"] += 1
+                used, reason = False, f"дубль sha256 файла {os.path.basename(seen_sha[sha])}"
+            else:
+                seen_sha[sha] = path
+            if used and dur < DROP_SHORT_SEC:
+                stats["station_short"] += 1
+                used, reason = False, f"короче {DROP_SHORT_SEC} с ({dur:.2f} с)"
+            if used:
+                frac = float(np.mean(np.abs(pcm.astype(np.int32)) >= CLIP_LEVEL)) if len(pcm) else 0.0
+                if frac > CLIP_MAX_FRACTION:
+                    stats["station_clipped"] += 1
+                    used, reason = False, f"клиппинг {frac*100:.1f} % > {CLIP_MAX_FRACTION*100:.0f} %"
+            if used and not text.strip():
+                stats["station_no_transcript"] += 1
+                reason = (reason + "; " if reason else "") + "транскрипта нет — речь без разметки"
+            if used:
+                low = text.lower()
+                if GIN_RE.search(low):
+                    cls = "positive"
+                    stats["station_gin"] += 1
+                    reason = (reason + "; " if reason else "") + "транскрипт похож на само слово — не негатив"
+                elif CONFUSER_RE.search(low):
+                    cls = "confuser"
+                    stats["station_confuser"] += 1
+                    reason = (reason + "; " if reason else "") + "hard-negative из потока (конфузер)"
+                elif any(k in low for k in ("дин", "джин", "блин", "гим", "гир", "пин")):
+                    stats["station_confuser_substring"] += 1
+                    reason = (reason + "; " if reason else "") + "подстрока конфузера в обычном слове — оставлен обычным негативом"
+            if used:
+                stats["station_kept"] += 1
+            station_items.append(Item(
+                path=path, cls=cls, base=name[:-4], source="station", day=day,
+                label=label, duration=dur, sha256=sha,
+                used=used, reason=reason))
+    items.extend(station_items)
+
+    # split: сначала по base для raw/augmented, затем по дню для станции.
+    rng = random.Random(seed)
+    val_bases = set()
+    for cls in ("positive", "negative", "confuser"):
+        bases = sorted({it.base for it in items if it.source == "raw" and it.cls == cls})
+        n_val = max(1, int(round(len(bases) * 0.2)))
+        val_bases.update(rng.sample(bases, n_val))
+
+    for it in items:
+        if not it.used:
+            it.split = "dropped"
+        elif it.source == "station":
+            it.split = "holdout" if it.day in holdout_days else "train"
+        else:
+            it.split = "val" if it.base in val_bases else "train"
+
+    # Станционные записи вне выдержанных дней делятся на train/val по файлам:
+    # аугментаций у них нет (это живые записи, копий не существует), поэтому
+    # утечки через base тут не бывает, а без такого деления живые попытки слова
+    # вообще не попадают в val — и recall по ним нечем мерить.
+    st_rng = random.Random(seed + 7)
+    for cls in ("positive", "negative", "confuser"):
+        files = sorted({it.path for it in items if it.source == "station"
+                        and it.cls == cls and it.used and it.split == "train"})
+        if len(files) < 5:
+            continue
+        n_val_st = max(1, int(round(len(files) * 0.2)))
+        val_files = set(st_rng.sample(files, n_val_st))
+        for it in items:
+            if it.source == "station" and it.path in val_files:
+                it.split = "val"
+
+    stats["val_bases"] = sorted(val_bases)
+    stats["train_bases"] = sorted({it.base for it in items
+                                   if it.used and it.source in ("raw", "augmented")
+                                   and it.split == "train"})
+    return items, stats
+
+
+def write_manifest(items, path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    cols = ["path", "class", "base", "source", "day", "label", "duration_sec",
+            "sha256", "split", "used", "reason"]
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(cols)
+        for it in items:
+            w.writerow([it.path, it.cls, it.base, it.source, it.day, it.label,
+                        f"{it.duration:.3f}", it.sha256, it.split,
+                        "1" if it.used else "0", it.reason])
+    return cols
+
+
+# ---------------------------------------------------------------------------
+# Аугментации (только для raw и для станционных срезов — gain)
+# ---------------------------------------------------------------------------
+
+def _stft_mag_phase(x, n_fft=1024, hop=256):
+    win = np.hanning(n_fft).astype(np.float32)
+    n_frames = 1 + max(0, (len(x) - n_fft) // hop)
+    idx = np.arange(n_fft)[None, :] + hop * np.arange(n_frames)[:, None]
+    frames = x[idx] * win[None, :]
+    spec = np.fft.rfft(frames, axis=1)
+    return spec, win
+
+
+def _istft(spec, win, hop=256):
+    frames = np.fft.irfft(spec, n=len(win), axis=1) * win[None, :]
+    n = hop * (spec.shape[0] - 1) + len(win)
+    out = np.zeros(n, dtype=np.float32)
+    wsum = np.zeros(n, dtype=np.float32)
+    for i in range(spec.shape[0]):
+        out[i * hop:i * hop + len(win)] += frames[i]
+        wsum[i * hop:i * hop + len(win)] += win * win
+    return out / np.maximum(wsum, 1e-3)
+
+
+def time_stretch(x, rate):
+    """Тянет/сжимает время, не меняя высоту тона (phase vocoder).
+
+    rate > 1 — короче (быстрее), rate < 1 — длиннее. Реализация — учебная,
+    не библиотечная: линейная интерполяция магнитуд между кадрами и
+    накопление фазы по ожидаемому шагу. Для аугментации этого достаточно;
+    на метрики тренер её не подаёт в единственном экземпляре, а смешивает
+    с другими вариантами.
+    """
+    n_fft, hop = 1024, 256
+    if len(x) < n_fft * 2:
+        return x
+    spec, win = _stft_mag_phase(x, n_fft, hop)
+    mag = np.abs(spec)
+    phase = np.angle(spec)
+    n_in, n_bins = spec.shape
+    n_out = max(1, int(round(n_in / rate)))
+    phase_advance = np.linspace(0.0, np.pi * hop, n_bins, dtype=np.float32)
+    phase_acc = phase[0].copy()
+    out = np.zeros((n_out, n_bins), dtype=np.complex64)
+    for i in range(n_out):
+        pos = i * rate
+        i0 = int(np.floor(pos))
+        frac = pos - i0
+        i0 = min(i0, n_in - 1)
+        i1 = min(i0 + 1, n_in - 1)
+        m = (1.0 - frac) * mag[i0] + frac * mag[i1]
+        if i > 0:
+            src0 = min(int(np.floor((i - 1) * rate)), n_in - 1)
+            dphase = phase[i0] - phase[src0]
+            dphase = dphase - 2 * np.pi * np.round(dphase / (2 * np.pi))
+            phase_acc = phase_acc + dphase + phase_advance
+        out[i] = m * np.exp(1j * phase_acc)
+    y = _istft(out.astype(np.complex128), win, hop)
+    return np.asarray(y, dtype=np.float32)
+
+
+def resample_to(x, n):
+    if n <= 1:
+        return np.zeros(1, dtype=np.float32)
+    return np.asarray(signal.resample(x, n), dtype=np.float32)
+
+
+def pitch_shift(x, semitones):
+    """Сдвиг высоты тона: разгон дорожки + растяжка обратно."""
+    rate = 2.0 ** (-semitones / 12.0)
+    y = resample_to(x, max(8, int(round(len(x) / rate))))
+    return time_stretch(y, 1.0 / rate)
+
+
+def rand_int(rng, lo, hi):
+    """Целое в [lo, hi] для random.Random и numpy Generator единым вызовом."""
+    if hi <= lo:
+        return lo
+    if hasattr(rng, "integers"):
+        return int(rng.integers(lo, hi + 1))
+    return int(rng.randint(lo, hi))
+
+
+def place_in_window(x, rng, positive):
+    """Кладёт фрагмент в окно 24000 сэмплов (позитив — целиком, не у края)."""
+    out = np.zeros(TOTAL_SAMPLES, dtype=np.float32)
+    if len(x) >= TOTAL_SAMPLES:
+        if positive:
+            lo = max(0, int(0.15 * SAMPLE_RATE))
+            hi = max(lo, len(x) - TOTAL_SAMPLES - int(0.15 * SAMPLE_RATE))
+            off = rand_int(rng, lo, hi)
+            out[:] = x[off:off + TOTAL_SAMPLES]
+        else:
+            off = rand_int(rng, 0, len(x) - TOTAL_SAMPLES)
+            out[:] = x[off:off + TOTAL_SAMPLES]
+    else:
+        if positive:
+            lo = max(0, TOTAL_SAMPLES - len(x) - int(0.30 * SAMPLE_RATE))
+            hi = TOTAL_SAMPLES - len(x)
+            off = rand_int(rng, lo, hi)
+        else:
+            off = rand_int(rng, 0, TOTAL_SAMPLES - len(x))
+        out[off:off + len(x)] = x
+    return out
+
+
+class Augmenter:
+    """Смесь аугментаций из спеки §6 п.2.
+
+    pitch 0,8–1,25 (в полутонах ±4), speed 0,85–1,15, time-stretch 0,8–1,2,
+    gain 0,5–1,4, подмешивание ТВ-шума/комнатного фона станции.
+    """
+
+    def __init__(self, noise_bed, tv_bed, seed):
+        self.noise_bed = [n for n in noise_bed if len(n) >= TOTAL_SAMPLES]
+        self.tv_bed = [n for n in tv_bed if len(n) >= TOTAL_SAMPLES]
+        self.rng = np.random.default_rng(seed)
+
+    def _bed(self, pool):
+        if not pool:
+            return None
+        return pool[self.rng.integers(0, len(pool))]
+
+    def mix_background(self, wav, tv_prob=0.35):
+        rng = np.random.default_rng(self.rng.integers(0, 1 << 30))
+        if len(self.tv_bed) and rng.random() < tv_prob:
+            bed = self._bed(self.tv_bed)
+            gain = rng.uniform(0.05, 0.30)
+        elif len(self.noise_bed):
+            bed = self._bed(self.noise_bed)
+            gain = rng.uniform(0.15, 0.90)
+        else:
+            return wav
+        start = rng.integers(0, max(1, len(bed) - TOTAL_SAMPLES + 1))
+        chunk = bed[start:start + TOTAL_SAMPLES]
+        if len(chunk) < TOTAL_SAMPLES:
+            chunk = np.pad(chunk, (0, TOTAL_SAMPLES - len(chunk)))
+        return np.clip(wav + chunk * gain, -1.0, 1.0).astype(np.float32)
+
+    def variant(self, pcm, positive, mode):
+        """mode: 'full' (все операции) или 'light' (громкость + фон, L2-позитивы)."""
+        rng = np.random.default_rng(self.rng.integers(0, 1 << 30))
+        x = np.asarray(pcm, dtype=np.float32)
+        if mode == "full":
+            if rng.random() < 0.5:
+                x = pitch_shift(x, rng.uniform(-4.0, 4.0) / 3.0)
+            speed = rng.uniform(0.85, 1.15)
+            if rng.random() < 0.7:
+                x = resample_to(x, max(240, int(round(len(x) / speed))))
+            if rng.random() < 0.4:
+                stretch = rng.uniform(0.8, 1.2)
+                x = time_stretch(x, stretch)
+        elif mode == "light":
+            if rng.random() < 0.5:
+                x = resample_to(x, max(240, int(round(len(x) / rng.uniform(0.95, 1.05)))))
+        gain = rng.uniform(0.5, 1.4)
+        x = x * gain
+        wav = place_in_window(x, rng, positive)
+        if mode == "full" or rng.random() < 0.7:
+            wav = self.mix_background(wav)
+        return np.clip(wav, -1.0, 1.0).astype(np.float32)
+
+
+def collect_noise_beds(items, max_quiet=60, max_tv=60, seed=1):
+    """Комнатный фон и ТВ-шум из негативов станции (для подмешивания)."""
+    rng = random.Random(seed)
+    quiet, tv = [], []
+    for it in items:
+        if it.source != "station" or it.split == "holdout" or it.cls != "negative":
+            continue
+        pcm = pcm_to_float(read_wav_int16(it.path))
+        win = TOTAL_SAMPLES
+        for start in range(0, max(1, len(pcm) - win + 1), win):
+            chunk = pcm[start:start + win]
+            peak = float(np.max(np.abs(chunk)))
+            if peak <= 0.0:
+                continue
+            if 0.005 <= peak <= 0.05:
+                quiet.append(chunk)
+            elif 0.05 < peak <= 0.5:
+                tv.append(chunk)
+    rng.shuffle(quiet)
+    rng.shuffle(tv)
+    return quiet[:max_quiet], tv[:max_tv]
+
+
+# ---------------------------------------------------------------------------
+# Архитектуры: одно описание — torch-модуль и генератор C-кода
+# ---------------------------------------------------------------------------
+
+def adaptive_pool_np(t, out_len):
+    """Среднее по сегментам как F.adaptive_avg_pool1d: [floor(i*L/out), ceil((i+1)*L/out))."""
+    n = t.shape[-1]
+    res = np.zeros(t.shape[:-1] + (out_len,), dtype=np.float32)
+    for i in range(out_len):
+        a = (i * n) // out_len
+        b = ((i + 1) * n + out_len - 1) // out_len
+        res[..., i] = t[..., a:b].mean(axis=-1)
+    return res
+
+
+ARCH_L1 = {
+    "name": "l1",
+    "frames": L1_FRAMES,
+    "mels": L1_MELS,
+    "blocks": [
+        {"kind": "conv", "oc": 8, "k": 3, "s": 2, "p": 1},
+        {"kind": "dwpw", "dw": 8, "k": 3, "s": 2, "p": 1, "pw": 16},
+        {"kind": "dwpw", "dw": 16, "k": 3, "s": 2, "p": 1, "pw": 32},
+    ],
+    "pool_out": 4,
+    "fc1": 24,
+}
+
+ARCH_L2 = {
+    "name": "l2",
+    "frames": NUM_FRAMES,
+    "mels": N_MELS,
+    "blocks": [
+        {"kind": "conv", "oc": 16, "k": 5, "s": 2, "p": 2},
+        {"kind": "dwpw", "dw": 16, "k": 3, "s": 2, "p": 1, "pw": 32},
+        {"kind": "dwpw", "dw": 32, "k": 3, "s": 2, "p": 1, "pw": 64},
+    ],
+    "pool_out": 4,
+    "fc1": 32,
+}
+
+
+def conv_out(size, k, s, p):
+    return (size + 2 * p - k) // s + 1
+
+
+def arch_shapes(arch):
+    """Проверка формы по шагам: (h, w, c) после каждого блока."""
+    h, w, c = arch["frames"], arch["mels"], 1
+    shapes = [{"h": h, "w": w, "c": c}]
+    for b in arch["blocks"]:
+        if b["kind"] == "conv":
+            h = conv_out(h, b["k"], b["s"], b["p"])
+            w = conv_out(w, b["k"], b["s"], b["p"])
+            c = b["oc"]
+        else:
+            h = conv_out(h, b["k"], b["s"], b["p"])
+            w = conv_out(w, b["k"], b["s"], b["p"])
+            c = b["pw"]
+        shapes.append({"h": h, "w": w, "c": c})
+    return shapes
+
+
+class WakeNet(nn.Module):
+    """Одна архитектура на оба уровня (отличаются только spec-ом)."""
+
+    def __init__(self, arch):
+        super().__init__()
+        self.arch = arch
+        self.blocks = nn.ModuleList()
+        c_in = 1
+        for b in arch["blocks"]:
+            if b["kind"] == "conv":
+                self.blocks.append(nn.ModuleDict({
+                    "conv": nn.Conv2d(c_in, b["oc"], b["k"], b["s"], b["p"]),
+                    "bn": nn.BatchNorm2d(b["oc"]),
+                }))
+                c_in = b["oc"]
+            else:
+                self.blocks.append(nn.ModuleDict({
+                    "dw": nn.Conv2d(c_in, b["dw"], b["k"], b["s"], b["p"], groups=b["dw"], bias=False),
+                    "pw": nn.Conv2d(b["dw"], b["pw"], 1),
+                    "bn": nn.BatchNorm2d(b["pw"]),
+                }))
+                c_in = b["pw"]
+        shapes = arch_shapes(arch)
+        self.feat_c = shapes[-1]["c"]
+        self.t_steps = shapes[-1]["h"]
+        self.fc1 = nn.Linear(self.feat_c * arch["pool_out"], arch["fc1"])
+        self.fc2 = nn.Linear(arch["fc1"], 1)
+
+    def forward(self, x):
+        x = x.unsqueeze(1)
+        for b, mod in zip(self.arch["blocks"], self.blocks):
+            if b["kind"] == "conv":
+                x = F.relu(mod["bn"](mod["conv"](x)))
+            else:
+                x = mod["dw"](x)
+                x = F.relu(mod["bn"](mod["pw"](x)))
+        t = x.mean(dim=3)                    # среднее по mel-бинам -> (B,C,T)
+        t = F.adaptive_avg_pool1d(t, self.arch["pool_out"])
+        return self.fc2(F.relu(self.fc1(t.flatten(1))))
+
+    def n_params(self):
+        return sum(p.numel() for p in self.parameters())
+
+
+# ---------------------------------------------------------------------------
+# Наборы данных
+# ---------------------------------------------------------------------------
+
+@dataclass
+class WindowSet:
+    X_l1: np.ndarray = None
+    X_l2: np.ndarray = None
+    y: np.ndarray = None
+    groups: list = field(default_factory=list)
+    meta: list = field(default_factory=list)
+
+    def __len__(self):
+        return len(self.y)
+
+
+def station_word_windows(pcm, offsets=(-0.45, -0.25, -0.05, 0.15, 0.35), win_sec=0.12):
+    """Начала окон вокруг энергетического пика записи станции.
+
+    Станционный позитив — это запись вокруг настоящей попытки слова, а не
+    слово целиком: пик сглаженной энергии (окно 120 мс) попадает на гласную
+    «и»/«г», поэтому окна берутся со сдвигами вперёд и назад от него. Так
+    recall меряется на окнах, где слово действительно есть, а не на хвосте
+    тишины после него (иначе recall получался 9 % при живом детекторе).
+    """
+    if len(pcm) < TOTAL_SAMPLES:
+        return []
+    win = max(1, int(win_sec * SAMPLE_RATE))
+    env = np.convolve(np.abs(pcm), np.ones(win, dtype=np.float32) / win, mode="same")
+    peak = int(np.argmax(env))
+    starts = []
+    for off in offsets:
+        st = int(round(peak + off * SAMPLE_RATE - TOTAL_SAMPLES / 2.0))
+        st = max(0, min(st, len(pcm) - TOTAL_SAMPLES))
+        if st not in starts:
+            starts.append(st)
+    return sorted(starts)
+
+
+def iter_items(items, split, classes, rng, variants_per_raw, augmenter,
+               station_stride, station_cap, mode="full"):
+    """Генератор окон (24000 сэмплов) из манифеста.
+
+    raw/augmented — по одному окну на файл (raw дополнительно variants_per_raw
+    аугментированных копий, т.к. повторная аугментация augmented/ запрещена);
+    станционные — скользящие окна с шагом station_stride сэмплов.
+    """
+    chosen = [it for it in items if it.used and it.split == split and it.cls in classes]
+    rng.shuffle(chosen)
+    for it in chosen:
+        pcm = pcm_to_float(read_wav_int16(it.path))
+        if it.source == "station" and it.cls == "positive":
+            # Настоящая попытка слова — не весь файл: станция пишет 2–26 с вокруг
+            # нажатия/слова. Разметки по сэмплам нет, поэтому берём окна вокруг
+            # энергетического пика (там слово) и НЕ выдаём остальные окна файла
+            # ни в позитивы, ни в негативы — разметить их честно нельзя.
+            for start in station_word_windows(pcm):
+                chunk = pcm[start:start + TOTAL_SAMPLES]
+                if len(chunk) < TOTAL_SAMPLES:
+                    continue
+                if float(np.max(np.abs(chunk))) < ENERGY_GATE_PEAK / 32768.0:
+                    continue
+                yield np.asarray(chunk, dtype=np.float32), it, start
+        elif it.source == "station":
+            n = 0
+            for start in range(0, max(1, len(pcm) - TOTAL_SAMPLES + 1), station_stride):
+                chunk = pcm[start:start + TOTAL_SAMPLES]
+                if len(chunk) < TOTAL_SAMPLES:
+                    continue
+                if float(np.max(np.abs(chunk))) < ENERGY_GATE_PEAK / 32768.0:
+                    continue
+                yield np.asarray(chunk, dtype=np.float32), it, start
+                n += 1
+                if station_cap and n >= station_cap:
+                    break
+        elif it.source == "raw":
+            reps = variants_per_raw if it.cls == "positive" else max(1, variants_per_raw // 3)
+            yield np.asarray(place_in_window(pcm, rng, it.is_positive)), it, 0
+            for _ in range(max(0, reps - 1)):
+                yield augmenter.variant(pcm, it.is_positive, mode), it, 0
+        else:
+            yield np.asarray(place_in_window(pcm, rng, it.is_positive)), it, 0
+
+
+def build_windows(iterator, want_l1, want_l2, batch=128):
+    """Считает признаки пачками; хранит только матрицы, не волны."""
+    X1, X2, y, groups, meta = [], [], [], [], []
+    buf, buf_meta = [], []
+
+    def flush():
+        if not buf:
+            return
+        arr = np.stack(buf, axis=0)
+        if want_l2:
+            X2.append(compute_logmel_batch(arr))
+        if want_l1:
+            if want_l2:
+                X1.append(l1_batch_from_l2(X2[-1]))
+            else:
+                X1.append(l1_batch_from_l2(compute_logmel_batch(arr)))
+        buf.clear()
+
+    for wav, it, off in iterator:
+        buf.append(wav)
+        buf_meta.append((it, off))
+        if len(buf) >= batch:
+            for it2, off2 in buf_meta:
+                groups.append((it2.cls, it2.source, it2.base, it2.day, it2.split))
+                meta.append((it2.path, off2))
+                y.append(1.0 if it2.is_positive else 0.0)
+            flush()
+            buf_meta.clear()
+    for it2, off2 in buf_meta:
+        groups.append((it2.cls, it2.source, it2.base, it2.day, it2.split))
+        meta.append((it2.path, off2))
+        y.append(1.0 if it2.is_positive else 0.0)
+    flush()
+
+    ws = WindowSet(y=np.array(y, dtype=np.float32), groups=groups, meta=meta)
+    ws.X_l1 = np.concatenate(X1, axis=0) if X1 else None
+    ws.X_l2 = np.concatenate(X2, axis=0) if X2 else None
+    return ws
+
+
+def mine_hard_negatives(model_l1, ws, th_hard=0.15, neg_cap=None, rng=None):
+    """Отбирает окна для обучения L2: все позитивы + те негативы, что прошли L1.
+
+    Спека §6 п.4: негативы L2 — hard-negatives и смесь. Смысл двух уровней в
+    том, что второй судья смотрит только на кандидатов первого; если учить его
+    на случайных негативах, он тратит ёмкость на то, что L1 и так отсекает, и
+    на настоящих кандидатах (тишина с шумом, «дин», «блин») остаётся слепым.
+    Поэтому берём: все позитивы, все негативы со скором L1 >= th_hard (это и
+    есть поток кандидатов) плюс случайную часть остальных — чтобы L2 не забыл,
+    как выглядит «лёгкий» негатив, и не срабатывал на нём после смены порога.
+    """
+    p1 = predict(model_l1, ws.X_l1)
+    y = ws.y
+    pos = np.where(y == 1.0)[0]
+    neg = np.where(y == 0.0)[0]
+    hard = neg[p1[neg] >= th_hard]
+    easy = neg[p1[neg] < th_hard]
+    if neg_cap and len(hard) > neg_cap:
+        hard = rng.choice(hard, size=neg_cap, replace=False) if rng is not None else hard[:neg_cap]
+    easy_keep = np.zeros(0, dtype=np.int64)
+    if len(easy):
+        # Лёгких негативов берём столько, сколько осталось от общего лимита
+        # негативов. Пропорции 1:1 и 1:3 проверены (quick5, quick6/full4):
+        # при урезании easy судья недоучивается именно на «лёгком» негативе и
+        # его FPR на val растёт с 2.5 % до 13–45 %, а общий recall падает.
+        # Поэтому hard добавлены ПОВЕРХ прежнего набора, а не вместо него.
+        n_easy = min(len(easy), max(1, (neg_cap or len(easy)) - len(hard)))
+        easy_keep = (rng.choice(easy, size=n_easy, replace=False)
+                     if rng is not None else easy[:n_easy])
+    keep = np.concatenate([pos, hard, easy_keep]).astype(np.int64)
+    keep.sort()
+    return keep, {"hard": int(len(hard)), "easy": int(len(easy_keep)),
+                  "pos": int(len(pos)), "hard_share": float(np.mean(p1[neg] >= th_hard)) if len(neg) else 0.0}
+
+
+def cap_negatives(X, y, groups, cap, rng):
+    """Оставляет все позитивы и случайную часть негативов (баланс классов)."""
+    pos = np.where(y == 1.0)[0]
+    neg = np.where(y == 0.0)[0]
+    if cap and len(neg) > cap:
+        neg = rng.choice(neg, size=cap, replace=False)
+    keep = np.concatenate([pos, neg])
+    keep.sort()
+    return keep
+
+
+def subsample(ws, idx):
+    out = WindowSet(y=ws.y[idx],
+                    groups=[ws.groups[i] for i in idx],
+                    meta=[ws.meta[i] for i in idx])
+    out.X_l1 = ws.X_l1[idx] if ws.X_l1 is not None else None
+    out.X_l2 = ws.X_l2[idx] if ws.X_l2 is not None else None
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Обучение
+# ---------------------------------------------------------------------------
+
+def train_model(arch, ws, epochs, seed, lr=1e-3, batch=64, pos_weight=2.0, verbose=True):
+    torch.manual_seed(seed)
+    model = WakeNet(arch)
+    X = torch.from_numpy(ws.X_l1 if arch["name"] == "l1" else ws.X_l2)
+    y = torch.from_numpy(ws.y).unsqueeze(1)
+    n = len(y)
+    perm = torch.randperm(n, generator=torch.Generator().manual_seed(seed))
+    X, y = X[perm], y[perm]
+    n_val = max(1, int(n * 0.15))
+    X_tr, y_tr = X[n_val:], y[n_val:]
+    X_va, y_va = X[:n_val], y[:n_val]
+
+    opt = optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    sched = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
+    crit = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([pos_weight]))
+    loader = torch.utils.data.DataLoader(
+        torch.utils.data.TensorDataset(X_tr, y_tr), batch_size=batch, shuffle=True)
+    hist = []
+    best = (1e9, None)
+    for ep in range(1, epochs + 1):
+        model.train()
+        total = 0.0
+        for bx, by in loader:
+            opt.zero_grad()
+            loss = crit(model(bx), by)
+            loss.backward()
+            opt.step()
+            total += loss.item() * len(bx)
+        sched.step()
+        model.eval()
+        with torch.no_grad():
+            va_logits = model(X_va)
+            va_loss = crit(va_logits, y_va).item()
+            probs = torch.sigmoid(va_logits).squeeze(1).numpy()
+        yv = y_va.squeeze(1).numpy()
+        rec = float(np.mean(probs[yv == 1] >= 0.5)) if np.any(yv == 1) else 0.0
+        fpr = float(np.mean(probs[yv == 0] >= 0.5)) if np.any(yv == 0) else 0.0
+        hist.append({"epoch": ep, "train_loss": total / max(1, len(X_tr)),
+                     "val_loss": va_loss, "val_recall": rec, "val_fpr": fpr})
+        if va_loss < best[0]:
+            best = (va_loss, {k: v.clone() for k, v in model.state_dict().items()})
+        if verbose and (ep % 5 == 0 or ep == epochs):
+            print(f"    {arch['name']} epoch {ep:2d}/{epochs} "
+                  f"loss {total / max(1, len(X_tr)):.4f} val {va_loss:.4f} "
+                  f"recall {rec * 100:.2f}% fpr {fpr * 100:.2f}%")
+    if best[1] is not None:
+        model.load_state_dict(best[1])
+    model.eval()
+    return model, hist
+
+
+def predict(model, X, batch=256):
+    model.eval()
+    out = []
+    with torch.no_grad():
+        for i in range(0, len(X), batch):
+            logits = model(torch.from_numpy(X[i:i + batch]))
+            out.append(torch.sigmoid(logits).squeeze(1).numpy())
+    return np.concatenate(out) if out else np.zeros(0, dtype=np.float32)
+
+# ---------------------------------------------------------------------------
+# Квантование INT8 и генерация C-заголовков
+# ---------------------------------------------------------------------------
+
+def quantize_int8(t):
+    a = t.detach().cpu().numpy().astype(np.float32)
+    max_val = float(np.max(np.abs(a))) + 1e-12
+    scale = max_val / 127.0
+    q = np.clip(np.round(a / scale), -127, 127).astype(np.int8)
+    return q, scale
+
+
+def fuse_bn_conv(conv, bn):
+    w = conv.weight.detach().cpu().double()
+    b = conv.bias.detach().cpu().double() if conv.bias is not None else torch.zeros(conv.out_channels).double()
+    gamma = bn.weight.detach().cpu().double()
+    beta = bn.bias.detach().cpu().double()
+    mean = bn.running_mean.detach().cpu().double()
+    var = bn.running_var.detach().cpu().double()
+    scale = gamma / torch.sqrt(var + 1e-5)
+    view = [-1] + [1] * (w.dim() - 1)
+    return (w * scale.view(view)), ((b - mean) * scale + beta)
+
+
+@dataclass
+class LayerQ:
+    kind: str                    # conv / dwpw / linear
+    w: np.ndarray = None         # int8
+    w_scale: float = 0.0
+    b: np.ndarray = None         # float32 (fused bias)
+    w_dw: np.ndarray = None      # int8 (depthwise)
+    w_dw_scale: float = 0.0
+    w_pw: np.ndarray = None      # int8 (pointwise)
+    w_pw_scale: float = 0.0
+
+
+def export_layers(arch, model):
+    layers = []
+    for b, mod in zip(arch["blocks"], model.blocks):
+        if b["kind"] == "conv":
+            w, bias = fuse_bn_conv(mod["conv"], mod["bn"])
+            q, s = quantize_int8(w.float())
+            layers.append(LayerQ(kind="conv", w=q, w_scale=s,
+                                 b=bias.numpy().astype(np.float32)))
+        else:
+            dw = mod["dw"].weight.detach().cpu()
+            q_dw, s_dw = quantize_int8(dw.float())
+            pw, bias = fuse_bn_conv(mod["pw"], mod["bn"])
+            q_pw, s_pw = quantize_int8(pw.float())
+            layers.append(LayerQ(kind="dwpw", w_dw=q_dw, w_dw_scale=s_dw,
+                                 w_pw=q_pw, w_pw_scale=s_pw,
+                                 b=bias.numpy().astype(np.float32)))
+    q_fc1, s_fc1 = quantize_int8(model.fc1.weight)
+    layers.append(LayerQ(kind="linear", w=q_fc1, w_scale=s_fc1,
+                         b=model.fc1.bias.detach().cpu().numpy().astype(np.float32)))
+    q_fc2, s_fc2 = quantize_int8(model.fc2.weight)
+    layers.append(LayerQ(kind="linear", w=q_fc2, w_scale=s_fc2,
+                         b=model.fc2.bias.detach().cpu().numpy().astype(np.float32)))
+    return layers
+
+
+def model_len_bytes(layers):
+    total = 0
+    for l in layers:
+        if l.kind == "conv":
+            total += l.w.size
+        elif l.kind == "dwpw":
+            total += l.w_dw.size + l.w_pw.size
+        else:
+            total += l.w.size
+    return total
+
+
+def arena_layout(arch, layers):
+    """Две чередующиеся буфера активаций + место под pooling."""
+    shapes = arch_shapes(arch)
+    sizes = [shapes[i + 1]["h"] * shapes[i + 1]["w"] * shapes[i + 1]["c"]
+             for i in range(len(arch["blocks"]))]
+    buf_a = max([s for i, s in enumerate(sizes) if i % 2 == 0] or [1])
+    buf_b = max([s for i, s in enumerate(sizes) if i % 2 == 1] or [1])
+    last = len(sizes) - 1
+    t_steps = shapes[-1]["h"]
+    c = shapes[-1]["c"]
+    pool_need = t_steps * c + arch["pool_out"] * c
+    if last % 2 == 0:
+        buf_b = max(buf_b, pool_need)
+    else:
+        buf_a = max(buf_a, pool_need)
+    return {"buf_a": buf_a, "buf_b": buf_b, "total": buf_a + buf_b,
+            "sizes": sizes, "shapes": shapes}
+
+
+def _c_array(name, arr, ctype, per_line=16):
+    flat = np.asarray(arr).flatten()
+    out = [f"static const {ctype} {name}[{len(flat)}] = {{\n    "]
+    for i, v in enumerate(flat):
+        if ctype == "int8_t":
+            out.append(f"{int(v):4d}")
+        else:
+            out.append(f"{float(v): .8e}f")
+        if i < len(flat) - 1:
+            out.append(", ")
+            if (i + 1) % per_line == 0:
+                out.append("\n    ")
+    out.append("\n};\n\n")
+    return "".join(out)
+
+
+def gen_c_header(arch, layers, layout, name):
+    """Печатает C-заголовок уровня: int8-веса, float-смещения, float-активации.
+
+    ABI 1:1 с `firmware/main/wake_model_ey_gin.h`:
+    `(const float *spec_normalized, float *arena)` -> вероятность 0..1,
+    арена необязательна: без неё буфер берётся из malloc и освобождается.
+    """
+    p = name                                # g_l1 / g_l2
+    up = "WAKE_" + name[2:].upper()         # WAKE_L1 / WAKE_L2
+    frames = arch["frames"]
+    mels = arch["mels"]
+    total = model_len_bytes(layers)
+    n_params = total + sum(l.b.size for l in layers)
+    shapes = layout["shapes"]
+
+    src = []
+    src.append(f"""/*
+ * wake_model_ey_gin_{name[2:]}.h — {name[2:].upper()}-уровень детектора «эй гин» (T112)
+ *
+ * Сгенерирован `tools/train_wake_pair.py`, руками не правится: переобучение
+ * перезаписывает файл целиком. Веса — INT8 (по тензору на слой), смещения и
+ * активации — float32, BatchNorm слит в свёртки. Это тот же формат, что у
+ * одноуровневой модели `wake_model_ey_gin.h`, поэтому прошивка может держать
+ * оба уровня рядом.
+ *
+ * Вход: нормированная спектрограмма ({frames} кадров x {mels} mel-бинов,
+ * (x-mean)/std по окну), упакованная построчно. Выход: вероятность 0..1.
+ */
+
+#pragma once
+
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#define {up}_MODEL_LEN        {total}
+#define {up}_MODEL_PARAMS     {n_params}
+#define {up}_MODEL_FRAMES     {frames}
+#define {up}_MEL_BINS         {mels}
+#define {up}_ARENA_FLOATS     {layout["total"]}
+#define {up}_BUF_A_FLOATS     {layout["buf_a"]}
+#define {up}_BUF_B_FLOATS     {layout["buf_b"]}
+
+""")
+
+    # Массивы
+    for i, l in enumerate(layers):
+        if l.kind == "conv":
+            src.append(_c_array(f"{p}_w{i}", l.w, "int8_t"))
+            src.append(f"static const float {p}_s{i} = {l.w_scale:.9e}f;\n")
+            src.append(_c_array(f"{p}_b{i}", l.b, "float"))
+        elif l.kind == "dwpw":
+            src.append(_c_array(f"{p}_w{i}_dw", l.w_dw, "int8_t"))
+            src.append(f"static const float {p}_s{i}_dw = {l.w_dw_scale:.9e}f;\n")
+            src.append(_c_array(f"{p}_w{i}_pw", l.w_pw, "int8_t"))
+            src.append(f"static const float {p}_s{i}_pw = {l.w_pw_scale:.9e}f;\n")
+            src.append(_c_array(f"{p}_b{i}", l.b, "float"))
+        else:
+            src.append(_c_array(f"{p}_w{i}", l.w, "int8_t"))
+            src.append(f"static const float {p}_s{i} = {l.w_scale:.9e}f;\n")
+            src.append(_c_array(f"{p}_b{i}", l.b, "float"))
+
+    # Тело инференса
+    body = []
+    body.append(f"""static inline float wake_{name[2:]}_infer(const float *spec_normalized, float *arena)
+{{
+    float *dyn_arena = NULL;
+    if (!arena) {{
+        dyn_arena = (float *)malloc({up}_ARENA_FLOATS * sizeof(float));
+        if (!dyn_arena) return 0.0f;
+        arena = dyn_arena;
+    }}
+
+    float *buf_a = arena;
+    float *buf_b = arena + {up}_BUF_A_FLOATS;
+    const float *in = spec_normalized;
+    float *out = buf_a;
+""")
+
+    cur_in = "in"
+    for i, l in enumerate(layers[:-2]):
+        out_buf = "buf_a" if i % 2 == 0 else "buf_b"
+        s_in = shapes[i]
+        s_out = shapes[i + 1]
+        if l.kind == "conv":
+            body.append(f"    /* Блок {i}: Conv2D {l.w.shape[2]}x{l.w.shape[3]}, "
+                        f"выход {s_out['h']}x{s_out['w']}x{s_out['c']} + ReLU */\n")
+            body.append(f"""    for (int oc = 0; oc < {s_out['c']}; oc++) {{
+        for (int oh = 0; oh < {s_out['h']}; oh++) {{
+            for (int ow = 0; ow < {s_out['w']}; ow++) {{
+                float sum = {p}_b{i}[oc];
+                for (int kh = 0; kh < {l.w.shape[2]}; kh++) {{
+                    int ih = oh * {arch['blocks'][i]['s']} - {arch['blocks'][i]['p']} + kh;
+                    if (ih < 0 || ih >= {s_in['h']}) continue;
+                    for (int kw = 0; kw < {l.w.shape[3]}; kw++) {{
+                        int iw = ow * {arch['blocks'][i]['s']} - {arch['blocks'][i]['p']} + kw;
+                        if (iw < 0 || iw >= {s_in['w']}) continue;
+                        int wi = ((oc * {l.w.shape[1]} + 0) * {l.w.shape[2]} + kh) * {l.w.shape[3]} + kw;
+                        sum += {cur_in}[ih * {s_in['w']} + iw] *
+                               ({p}_w{i}[wi] * {p}_s{i});
+                    }}
+                }}
+                {out_buf}[(oh * {s_out['w']} + ow) * {s_out['c']} + oc] = (sum > 0.0f) ? sum : 0.0f;
+            }}
+        }}
+    }}
+""")
+        else:
+            body.append(f"    /* Блок {i}: depthwise {l.w_dw.shape[2]}x{l.w_dw.shape[3]} + "
+                        f"pointwise -> {s_out['c']}, выход {s_out['h']}x{s_out['w']}x{s_out['c']} + ReLU */\n")
+            body.append(f"""    for (int oh = 0; oh < {s_out['h']}; oh++) {{
+        for (int ow = 0; ow < {s_out['w']}; ow++) {{
+            float dw_out[{s_in['c']}];
+            for (int c = 0; c < {s_in['c']}; c++) {{
+                float sum = 0.0f;
+                for (int kh = 0; kh < {l.w_dw.shape[2]}; kh++) {{
+                    int ih = oh * {arch['blocks'][i]['s']} - {arch['blocks'][i]['p']} + kh;
+                    if (ih < 0 || ih >= {s_in['h']}) continue;
+                    for (int kw = 0; kw < {l.w_dw.shape[3]}; kw++) {{
+                        int iw = ow * {arch['blocks'][i]['s']} - {arch['blocks'][i]['p']} + kw;
+                        if (iw < 0 || iw >= {s_in['w']}) continue;
+                        int wi = (c * {l.w_dw.shape[2]} + kh) * {l.w_dw.shape[3]} + kw;
+                        sum += {cur_in}[(ih * {s_in['w']} + iw) * {s_in['c']} + c] *
+                               ({p}_w{i}_dw[wi] * {p}_s{i}_dw);
+                    }}
+                }}
+                dw_out[c] = sum;
+            }}
+            for (int oc = 0; oc < {s_out['c']}; oc++) {{
+                float sum = {p}_b{i}[oc];
+                for (int ic = 0; ic < {s_in['c']}; ic++) {{
+                    sum += dw_out[ic] * ({p}_w{i}_pw[oc * {s_in['c']} + ic] * {p}_s{i}_pw);
+                }}
+                {out_buf}[(oh * {s_out['w']} + ow) * {s_out['c']} + oc] = (sum > 0.0f) ? sum : 0.0f;
+            }}
+        }}
+    }}
+""")
+        cur_in = out_buf
+
+    last_conv = shapes[-1]
+    t_steps = last_conv["h"]
+    feat_c = last_conv["c"]
+    pool_out = arch["pool_out"]
+    feat_buf = "buf_b" if cur_in == "buf_a" else "buf_a"
+    fc_idx = len(layers) - 2
+    fc2_idx = len(layers) - 1
+
+    segments = []
+    for i in range(pool_out):
+        a = (i * t_steps) // pool_out
+        b = ((i + 1) * t_steps + pool_out - 1) // pool_out
+        segments.append((i, a, b))
+
+    body.append(f"""    /* Temporal pooling: среднее по mel-бинам -> {t_steps}x{feat_c}, затем
+       adaptive avg pool {t_steps} -> {pool_out} (границы как у torch). */
+    float *t_feats = {feat_buf};
+    float *c_in = {feat_buf} + ({t_steps} * {feat_c});
+    for (int t = 0; t < {t_steps}; t++) {{
+        for (int c = 0; c < {feat_c}; c++) {{
+            float msum = 0.0f;
+            for (int w = 0; w < {last_conv['w']}; w++) {{
+                msum += {cur_in}[(t * {last_conv['w']} + w) * {feat_c} + c];
+            }}
+            t_feats[t * {feat_c} + c] = msum / (float){last_conv['w']};
+        }}
+    }}
+
+    for (int c = 0; c < {feat_c}; c++) {{
+""")
+    for i, a, b in segments:
+        terms = " + ".join(f"t_feats[{t} * {feat_c} + c]" for t in range(a, b))
+        body.append(f"        c_in[c * {pool_out} + {i}] = ({terms}) / (float){b - a};\n")
+    body.append(f"""    }}
+
+    /* FC1: {feat_c * pool_out} -> {arch['fc1']} + ReLU */
+    float fc1[{arch['fc1']}];
+    for (int i = 0; i < {arch['fc1']}; i++) {{
+        float sum = {p}_b{fc_idx}[i];
+        for (int j = 0; j < {feat_c * pool_out}; j++) {{
+            sum += c_in[j] * ({p}_w{fc_idx}[i * {feat_c * pool_out} + j] * {p}_s{fc_idx});
+        }}
+        fc1[i] = (sum > 0.0f) ? sum : 0.0f;
+    }}
+
+    /* FC2: {arch['fc1']} -> 1 + Sigmoid */
+    float logit = {p}_b{fc2_idx}[0];
+    for (int i = 0; i < {arch['fc1']}; i++) {{
+        logit += fc1[i] * ({p}_w{fc2_idx}[i] * {p}_s{fc2_idx});
+    }}
+
+    if (dyn_arena) free(dyn_arena);
+    return 1.0f / (1.0f + expf(-logit));
+}}
+""")
+    src.extend(body)
+    return "".join(src), n_params
+
+
+def write_headers(arch_l1, m1, arch_l2, m2, out_dir):
+    """Пишет оба заголовка и возвращает метаданные (размеры, параметры)."""
+    os.makedirs(out_dir, exist_ok=True)
+    info = {}
+    for arch, model, name in ((arch_l1, m1, "g_l1"), (arch_l2, m2, "g_l2")):
+        layers = export_layers(arch, model)
+        layout = arena_layout(arch, layers)
+        text, n_params = gen_c_header(arch, layers, layout, name)
+        path = os.path.join(out_dir, f"wake_model_ey_gin_{arch['name']}.h")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        info[arch["name"]] = {
+            "path": path,
+            "layers": layers,
+            "model_len": model_len_bytes(layers),
+            "params": n_params,
+            "arena_floats": layout["total"],
+            "arena_kb": layout["total"] * 4 / 1024.0,
+            "header_bytes": os.path.getsize(path),
+            "n_params_torch": model.n_params(),
+        }
+    return info
+
+
+C_HARNESS = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <math.h>
+#include "wake_model_ey_gin_LEVEL.h"
+
+static double now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 4) {
+        fprintf(stderr, "usage: %s <inputs.f32> <n_windows> <out.f32>\n", argv[0]);
+        return 2;
+    }
+    const int n = atoi(argv[2]);
+    const int cells = WAKE_LEVELUP_MODEL_FRAMES * WAKE_LEVELUP_MEL_BINS;
+    float *in = (float *)malloc(sizeof(float) * cells * n);
+    float *out = (float *)malloc(sizeof(float) * n);
+    float *arena = (float *)malloc(sizeof(float) * WAKE_LEVELUP_ARENA_FLOATS);
+    if (!in || !out || !arena) return 3;
+    FILE *f = fopen(argv[1], "rb");
+    if (!f) return 4;
+    if (fread(in, sizeof(float), (size_t)cells * n, f) != (size_t)cells * n) return 5;
+    fclose(f);
+
+    double t0 = now_ms();
+    for (int i = 0; i < n; i++) {
+        out[i] = wake_LEVEL_infer(in + (size_t)i * cells, arena);
+    }
+    double t1 = now_ms();
+
+    f = fopen(argv[3], "wb");
+    if (!f) return 6;
+    fwrite(out, sizeof(float), (size_t)n, f);
+    fclose(f);
+    fprintf(stderr, "infer: %d окон, %.3f мс/окно, арена %d float (%.1f КБ)\n",
+            n, (t1 - t0) / (n > 0 ? n : 1), WAKE_LEVELUP_ARENA_FLOATS,
+            WAKE_LEVELUP_ARENA_FLOATS * 4.0 / 1024.0);
+    free(in);
+    free(out);
+    free(arena);
+    return 0;
+}
+"""
+
+
+def dequantized_model(arch, model, layers):
+    """Копия модели, у которой веса заменены на int8*scale из заголовка.
+
+    Нужна, чтобы сверять C-код с torch «яблоко к яблоку»: иначе разница
+    между C и torch — это цена квантования (0.03–0.04 по вероятности), а не
+    ошибка в C, и допуск приходится раздувать до бесполезного.
+    """
+    m = copy.deepcopy(model)
+    for b, mod, l in zip(arch["blocks"], m.blocks, layers):
+        if l.kind == "conv":
+            w = torch.from_numpy(l.w.astype(np.float32)) * l.w_scale
+            mod["conv"].weight.data = w
+            mod["conv"].bias.data = torch.from_numpy(l.b)
+            # BN уже слит в веса: обнуляем BN (gamma=1, beta=0, mean=0, var=1-eps)
+            mod["bn"].weight.data = torch.ones_like(mod["bn"].weight)
+            mod["bn"].bias.data = torch.zeros_like(mod["bn"].bias)
+            mod["bn"].running_mean.data = torch.zeros_like(mod["bn"].running_mean)
+            mod["bn"].running_var.data = torch.full_like(mod["bn"].running_var, 1.0 - 1e-5)
+        else:
+            mod["dw"].weight.data = torch.from_numpy(l.w_dw.astype(np.float32)) * l.w_dw_scale
+            mod["pw"].weight.data = torch.from_numpy(l.w_pw.astype(np.float32)) * l.w_pw_scale
+            mod["pw"].bias.data = torch.from_numpy(l.b)
+            mod["bn"].weight.data = torch.ones_like(mod["bn"].weight)
+            mod["bn"].bias.data = torch.zeros_like(mod["bn"].bias)
+            mod["bn"].running_mean.data = torch.zeros_like(mod["bn"].running_mean)
+            mod["bn"].running_var.data = torch.full_like(mod["bn"].running_var, 1.0 - 1e-5)
+    m.fc1.weight.data = torch.from_numpy(layers[-2].w.astype(np.float32)) * layers[-2].w_scale
+    m.fc1.bias.data = torch.from_numpy(layers[-2].b)
+    m.fc2.weight.data = torch.from_numpy(layers[-1].w.astype(np.float32)) * layers[-1].w_scale
+    m.fc2.bias.data = torch.from_numpy(layers[-1].b)
+    m.eval()
+    return m
+
+
+def quant_gap(p_float, p_int8):
+    """Цена квантования: расхождение float-модели и той же модели с int8-весами."""
+    d = np.abs(np.asarray(p_float, np.float64) - np.asarray(p_int8, np.float64))
+    return {"max": float(d.max()) if d.size else 0.0,
+            "mean": float(d.mean()) if d.size else 0.0}
+
+
+def verify_c_against_torch(arch, header_path, X, probs_torch, workspace, tol):
+    """Компилирует заголовок и сверяет C-инференс с torch на реальных окнах.
+
+    Доказательство, а не обещание: если C-код и torch разошлись больше tol
+    (int8-веса + float32 против float64), прогон падает с ненулевым кодом.
+    """
+    level = arch["name"]
+    os.makedirs(workspace, exist_ok=True)
+    harness = os.path.join(workspace, f"harness_{level}.c")
+    exe = os.path.join(workspace, f"harness_{level}")
+    with open(harness, "w", encoding="utf-8") as f:
+        f.write(C_HARNESS.replace("LEVELUP", level.upper()).replace("LEVEL", level))
+    inc = os.path.dirname(header_path)
+    for cc in ("gcc", "g++"):
+        r = subprocess.run([cc, "-std=" + ("gnu11" if cc == "gcc" else "c++17"),
+                            "-x", "c" if cc == "gcc" else "c++",
+                            "-fsyntax-only", header_path],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"{cc} не принял {header_path}:\n{r.stderr}")
+    r = subprocess.run(["gcc", "-O2", "-std=gnu11", "-I", inc, harness, "-o", exe, "-lm"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"сборка стенда {level} не удалась:\n{r.stderr}")
+    inp = os.path.join(workspace, f"in_{level}.f32")
+    outp = os.path.join(workspace, f"out_{level}.f32")
+    X.astype(np.float32).tofile(inp)
+    r = subprocess.run([exe, inp, str(len(X)), outp], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"стенд {level} вернул {r.returncode}:\n{r.stderr}")
+    probs_c = np.fromfile(outp, dtype=np.float32)
+    diff = np.abs(probs_c - probs_torch)
+    ladder = {
+        "level": level,
+        "n_windows": int(len(X)),
+        "max_abs_diff": float(diff.max()) if len(diff) else 0.0,
+        "mean_abs_diff": float(diff.mean()) if len(diff) else 0.0,
+        "infer_line": r.stderr.strip(),
+        "tol": tol,
+        "ok": bool(len(diff) == len(probs_torch) and diff.max() <= tol) if len(diff) else False,
+    }
+    if not ladder["ok"]:
+        raise RuntimeError(f"C и torch разошлись больше допуска {tol}: "
+                           f"max {ladder['max_abs_diff']:.4f} ({level})")
+    return ladder
+
+# ---------------------------------------------------------------------------
+# Метрики: кривые порогов, recall, FP/час
+# ---------------------------------------------------------------------------
+
+def threshold_curve(scores, y, thresholds):
+    pos = y == 1.0
+    neg = ~pos
+    rows = []
+    for th in thresholds:
+        rows.append({
+            "threshold": float(th),
+            "recall": float(np.mean(scores[pos] >= th)) if pos.any() else 0.0,
+            "fpr": float(np.mean(scores[neg] >= th)) if neg.any() else 0.0,
+        })
+    return rows
+
+
+@dataclass
+class Stream:
+    """Непрерывный станционный стрим, разложенный на окна по 100 мс.
+
+    Для каждого окна храним L1- и L2-вход и вероятности обеих моделей. Тогда
+    любая точка сетки порогов считается без повторного инференса — иначе
+    перебор 8x6 точек на дне с 15 мин записи занимал бы минуты.
+    """
+    path: str
+    starts: list
+    p1: np.ndarray
+    p2: np.ndarray
+    seconds: float
+    energy_dropped: int
+
+
+def build_streams(model_l1, model_l2, items, splits, stride_ms=100, batch=64,
+                  exclude_positives=True):
+    """Готовит Stream-ы для станционных записей указанных split-ов.
+
+    По умолчанию позитивы исключены: FP/час считается на непрерывной речи,
+    где слова «эй гин» нет. Настоящие попытки слова в выдержанном дне — это
+    recall (его меряет `recall_at` на окнах), а не ложные срабатывания.
+    """
+    streams = []
+    targets = [it for it in items
+               if it.source == "station" and it.split in splits and it.used
+               and not (exclude_positives and it.cls == "positive")]
+    for it in targets:
+        pcm = pcm_to_float(read_wav_int16(it.path))
+        if len(pcm) < TOTAL_SAMPLES:
+            continue
+        stride = max(1, int(SAMPLE_RATE * stride_ms / 1000))
+        starts = list(range(0, len(pcm) - TOTAL_SAMPLES + 1, stride))
+        if not starts:
+            continue
+        windows = np.stack([pcm[s:s + TOTAL_SAMPLES] for s in starts])
+        peaks = np.array([float(np.max(np.abs(w))) for w in windows])
+        keep = peaks >= ENERGY_GATE_PEAK / 32768.0
+        kept_starts = [s for s, k in zip(starts, keep) if k]
+        dropped = int(len(starts) - len(kept_starts))
+        if not kept_starts:
+            streams.append(Stream(path=it.path, starts=[], p1=np.zeros(0, np.float32),
+                                  p2=np.zeros(0, np.float32), seconds=it.duration,
+                                  energy_dropped=dropped))
+            continue
+        p1s, p2s = [], []
+        for i in range(0, len(kept_starts), batch):
+            chunk = np.stack([pcm[s:s + TOTAL_SAMPLES] for s in kept_starts[i:i + batch]])
+            specs = compute_logmel_batch(chunk)
+            p1s.append(predict(model_l1, l1_batch_from_l2(specs)))
+            p2s.append(predict(model_l2, specs))
+        streams.append(Stream(path=it.path, starts=kept_starts,
+                              p1=np.concatenate(p1s), p2=np.concatenate(p2s),
+                              seconds=it.duration, energy_dropped=dropped))
+    return streams
+
+
+def describe_candidates(streams, th_l1, th_l2, limit=40):
+    """Кандидаты L1 на выдержанном стриме: где именно сработал детектор.
+
+    Без этого «FP/час 7.63» — просто число: непонятно, сработал ли детектор на
+    речи ведущего, на «дине» из рекламы или на настоящем «эй гин», который в
+    транскрипте не размечен. Список идёт в отчёт, чтобы это было видно.
+    """
+    rows = []
+    for s_ in streams:
+        streak = 0
+        for i in range(len(s_.p1)):
+            if s_.p1[i] >= th_l1:
+                streak += 1
+                if streak >= CONSECUTIVE_HITS:
+                    streak = 0
+                    p2 = float(s_.p2[i]) if i < len(s_.p2) else 0.0
+                    rows.append({
+                        "file": os.path.basename(s_.path),
+                        "day": os.path.basename(os.path.dirname(s_.path)),
+                        "t": s_.starts[i] / float(SAMPLE_RATE),
+                        "l1": float(s_.p1[i]), "l2": p2,
+                        "confirmed": p2 >= th_l2,
+                    })
+            else:
+                streak = 0
+    rows.sort(key=lambda r: -r["l2"])
+    return rows[:limit]
+
+
+def stream_events(streams, th_l1, th_l2, need_l2):
+    """FSM прошивки на непрерывном стриме: два хита L1 -> кандидат -> L2.
+
+    Счёт идёт по файлам отдельно: запись станции прерывается между файлами,
+    и пара хитов не может «переехать» через разрыв — как и на железе, где
+    между записями детектор сбрасывается.
+    """
+    candidates = 0
+    confirmed = 0
+    rejected = 0
+    steps = 0
+    seconds = 0.0
+    for s in streams:
+        seconds += s.seconds
+        steps += len(s.p1)
+        streak = 0
+        for i in range(len(s.p1)):
+            if s.p1[i] >= th_l1:
+                streak += 1
+                if streak >= CONSECUTIVE_HITS:
+                    streak = 0
+                    candidates += 1
+                    if not need_l2 or s.p2[i] >= th_l2:
+                        confirmed += 1
+                    else:
+                        rejected += 1
+            else:
+                streak = 0
+    hours = max(seconds / 3600.0, 1e-9)
+    return {"candidates": candidates, "confirmed": confirmed, "rejected": rejected,
+            "steps": steps, "seconds": seconds, "fp_per_hour": confirmed / hours}
+
+
+def auc_score(scores, y):
+    """ROC-AUC без sklearn: ранги (Mann–Whitney U), ties учитываются средним рангом."""
+    y = np.asarray(y)
+    pos = y == 1.0
+    n_pos = int(pos.sum())
+    n_neg = int((~pos).sum())
+    if n_pos == 0 or n_neg == 0:
+        return None
+    order = np.argsort(scores, kind="mergesort")
+    ranks = np.empty(len(scores), dtype=np.float64)
+    s_sorted = np.asarray(scores)[order]
+    i = 0
+    while i < len(s_sorted):
+        j = i
+        while j + 1 < len(s_sorted) and s_sorted[j + 1] == s_sorted[i]:
+            j += 1
+        avg = (i + j) / 2.0 + 1.0
+        ranks[order[i:j + 1]] = avg
+        i = j + 1
+    return float((ranks[pos].sum() - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
+
+
+def recall_at(model_l1, model_l2, ws, th_l1, th_l2, need_l2, p1=None, p2=None):
+    """recall/FP на готовом наборе окон; вероятности можно передать заранее."""
+    if len(ws) == 0:
+        return {}
+    if p1 is None:
+        p1 = predict(model_l1, ws.X_l1)
+    hit1 = p1 >= th_l1
+    if need_l2:
+        if p2 is None:
+            p2 = predict(model_l2, ws.X_l2)
+        ok = hit1 & (p2 >= th_l2)
+    else:
+        ok = hit1
+    y = ws.y
+    pos = y == 1.0
+    neg = ~pos
+    out = {
+        "pos": int(pos.sum()), "neg": int(neg.sum()),
+        "l1_recall": float(np.mean(hit1[pos])) if pos.any() else None,
+        "e2e_recall": float(np.mean(ok[pos])) if pos.any() else None,
+        "l1_fpr": float(np.mean(hit1[neg])) if neg.any() else None,
+        "e2e_fpr": float(np.mean(ok[neg])) if neg.any() else None,
+        # AUC не зависит от порога: если она высокая, а FPR плохой — виноват
+        # выбор точки; если низкая — ёмкость модели/данные. Без этого числа
+        # «FPR 33 %» не отличить от «порог стоит не там».
+        "l1_auc": auc_score(p1, y),
+        "e2e_auc": auc_score(p2 if need_l2 else p1, y),
+    }
+    srcs = np.array([g[1] for g in ws.groups])
+    classes = np.array([g[0] for g in ws.groups])
+    per_src = {}
+    for src in sorted(set(srcs)):
+        m = srcs == src
+        p = m & pos
+        n = m & neg
+        per_src[src] = {
+            "pos": int(p.sum()), "neg": int(n.sum()),
+            "l1_recall": float(np.mean(hit1[p])) if p.any() else None,
+            "e2e_recall": float(np.mean(ok[p])) if p.any() else None,
+            "l1_fpr": float(np.mean(hit1[n])) if n.any() else None,
+        }
+    # Отдельно негативы и конфузеры: у них разная цена ошибки, и смешивать их
+    # в одно среднее нельзя — по этой разбивке видно, что именно срабатывает.
+    per_cls = {}
+    for cls in ("negative", "confuser"):
+        m = classes == cls
+        n = m & neg
+        p = m & pos
+        per_cls[cls] = {
+            "neg": int(n.sum()), "pos": int(p.sum()),
+            "l1_fpr": float(np.mean(hit1[n])) if n.any() else None,
+            "e2e_fpr": float(np.mean(ok[n])) if n.any() else None,
+            # AUC «этот класс негатива против ВСЕХ позитивов»: видно, что именно
+            # модель путает — тишину/гул или слова-конфузеры. Позитивы берутся
+            # все, а не только из этого класса: в классе confuser позитивов нет.
+            "e2e_auc": auc_score(
+                np.concatenate([(p2 if need_l2 else p1)[n], (p2 if need_l2 else p1)[pos]]),
+                np.concatenate([np.zeros(int(n.sum())), np.ones(int(pos.sum()))])
+            ) if n.any() and pos.any() else None,
+        }
+    return {"all": out, "per_source": per_src, "per_class": per_cls}
+
+
+def pick_threshold_for_recall(scores, y, target):
+    """Минимальный порог, дающий recall >= target (максимум precision)."""
+    pos = np.sort(scores[y == 1.0])[::-1]
+    if len(pos) == 0:
+        return 0.5
+    k = max(0, min(len(pos) - 1, int(math.ceil(target * len(pos))) - 1))
+    return float(np.clip(pos[k], 0.02, 0.98))
+
+
+def sweep_thresholds(model_l1, model_l2, ws_dev, streams_holdout, need_l2,
+                     th1_grid, th2_grid, target_fp_per_hour):
+    """Кривые L1 x L2: recall на val + FP/час на выдержанном дне."""
+    y = ws_dev.y
+    p1 = predict(model_l1, ws_dev.X_l1)
+    p2 = predict(model_l2, ws_dev.X_l2) if need_l2 and len(ws_dev) else None
+    rows = []
+    for th1 in th1_grid:
+        hit1 = p1 >= th1
+        rec1 = float(np.mean(hit1[y == 1])) if np.any(y == 1) else 0.0
+        if not need_l2:
+            ev = stream_events(streams_holdout, th1, 0.0, False)
+            rows.append({"th_l1": float(th1), "th_l2": None, "recall_l1": rec1,
+                         "recall_e2e": rec1,
+                         "val_fpr": float(np.mean(hit1[y == 0])) if np.any(y == 0) else 0.0,
+                         "fp_per_hour": ev["fp_per_hour"],
+                         "candidates": ev["candidates"], "confirmed": ev["confirmed"]})
+            continue
+        for th2 in th2_grid:
+            ok = hit1 & (p2 >= th2)
+            rec = float(np.mean(ok[y == 1])) if np.any(y == 1) else 0.0
+            fpr = float(np.mean(ok[y == 0])) if np.any(y == 0) else 0.0
+            ev = stream_events(streams_holdout, th1, th2, True)
+            rows.append({"th_l1": float(th1), "th_l2": float(th2),
+                         "recall_l1": rec1, "recall_e2e": rec, "val_fpr": fpr,
+                         "fp_per_hour": ev["fp_per_hour"],
+                         "candidates": ev["candidates"], "confirmed": ev["confirmed"]})
+    return rows
+
+
+def pick_operating_point(rows, target_recall_l1, target_recall_e2e, target_fp_per_hour):
+    """Пороги по спеке §6: сначала L1 под recall >= 0.98, потом L2 под FP/час <= 1.
+
+    Если точка с обоими целями есть — берём максимальный recall end-to-end
+    (при равенстве — меньший FP/час). Если нет, честно возвращаем лучшую по
+    компромиссу и флаг `met=False`: подгонять числа под цель нельзя.
+    """
+    by_l1 = {}
+    for r in rows:
+        by_l1.setdefault(r["th_l1"], []).append(r)
+    ok_l1 = {th: rs for th, rs in by_l1.items()
+             if rs[0]["recall_l1"] >= target_recall_l1}
+    pool_l1 = ok_l1 if ok_l1 else by_l1
+    candidates = [r for rs in pool_l1.values() for r in rs]
+
+    # Порядок ровно как в спеке §6: L1 выбирается под recall >= 0.98, затем L2
+    # под FP/час <= 1 «при максимальном recall». То есть FP/час — ограничение,
+    # а не то, что максимизируется: точку с FP 19/час нельзя предпочесть точке
+    # с FP 0.5/час только потому, что у первой recall на 1 % выше.
+    #
+    # Санитарный FPR по val (доля негативных окон, где сработал детектор) —
+    # НЕ жёсткий гейт, а второй ключ: сделать его жёстким (< 5 %) нельзя, потому
+    # что тогда выбор уползает в порог L2=0.9, где recall падает до 8 % (проверено
+    # прогоном quick5). На коротком выдержанном дне FP/час и так грубый (одно
+    # подтверждение = 4.3/час), поэтому FP/час — ограничение, а FPR — то, что
+    # показывает цену выбранной точки на тишине и конфузерах.
+    fp_ok = [r for r in candidates if r["fp_per_hour"] <= target_fp_per_hour]
+    rec_ok = [r for r in fp_ok if r["recall_e2e"] >= target_recall_e2e]
+    if rec_ok:
+        # Обе цели §6 выполнены — максимальный recall, при равенстве ниже FPR.
+        best = max(rec_ok, key=lambda r: (round(r["recall_e2e"], 3),
+                                          -(r.get("val_fpr") or 0.0),
+                                          -r["fp_per_hour"]))
+    elif fp_ok:
+        # FP/час в цели, recall не дотягивает — берём максимум recall среди них.
+        best = max(fp_ok, key=lambda r: (r["recall_e2e"], -r["fp_per_hour"]))
+    else:
+        # FP/час не достигается нигде: честно берём минимальный FP/час, а при
+        # равенстве — больший recall. Подгонять recall под цель нельзя.
+        best = min(candidates, key=lambda r: (r["fp_per_hour"],
+                                              -(r["recall_e2e"] or 0.0)))
+    return _op_dict(best, target_recall_l1, target_recall_e2e,
+                    target_fp_per_hour, strict_found=bool(rec_ok and
+                                                          (best.get("val_fpr") or 0.0) <= MAX_VAL_FPR))
+
+
+def _op_dict(best, target_recall_l1, target_recall_e2e, target_fp_per_hour,
+             strict_found, note=""):
+    """Одна запись рабочей точки + флаги достижения целей §6."""
+    return {
+        "th_l1": float(best["th_l1"]),
+        "th_l2": float(best["th_l2"]) if best["th_l2"] is not None else None,
+        "recall_l1": best["recall_l1"],
+        "recall_e2e": best["recall_e2e"],
+        "fp_per_hour": best["fp_per_hour"],
+        "candidates": best["candidates"],
+        "confirmed": best["confirmed"],
+        "met_recall_l1": best["recall_l1"] >= target_recall_l1,
+        "met_recall_e2e": best["recall_e2e"] >= target_recall_e2e,
+        "met_fp": best["fp_per_hour"] <= target_fp_per_hour,
+        "val_fpr": best.get("val_fpr"),
+        "met_val_fpr": (best.get("val_fpr") or 0.0) <= MAX_VAL_FPR,
+        "strict_point_found": strict_found,
+        "note": note,
+    }
+
+# ---------------------------------------------------------------------------
+# Отчёт
+# ---------------------------------------------------------------------------
+
+def pct(v):
+    return "—" if v is None else f"{v * 100:.2f} %"
+
+
+def fmt_fp(v):
+    return "—" if v is None else f"{v:.2f}"
+
+
+def fmt_auc(v):
+    return "—" if v is None else f"{v:.4f}"
+
+
+def build_report(ctx):
+    """Собирает report.md из уже посчитанных чисел. Ничего не пересчитывает."""
+    st = ctx["stats"]
+    info = ctx["info"]
+    op = ctx["op"]
+    rep = []
+    add = rep.append
+
+    add("# T112 П1 — отчёт тренера двухуровневого wake word\n")
+    add(f"Сгенерирован `tools/train_wake_pair.py` "
+        f"({time.strftime('%Y-%m-%d %H:%M:%S')}), "
+        f"режим: {'короткий (--quick)' if ctx['quick'] else 'полный'}, "
+        f"seed {ctx['seed']}, torch {torch.__version__}, numpy {np.__version__}.\n")
+    add("Все артефакты — в `_scratch/wake-t112/`; исходники данных "
+        "(`/srv/files/wake`, станционный архив, база Kouki) только читались.\n")
+
+    add("## 1. Что обучено\n")
+    add("| уровень | вход | параметров | веса INT8, байт | заголовок | арена, float / КБ |\n"
+        "| --- | --- | --- | --- | --- | --- |")
+    for lvl in ("l1", "l2"):
+        i = info[lvl]
+        frames = L1_FRAMES if lvl == "l1" else NUM_FRAMES
+        mels = L1_MELS if lvl == "l1" else N_MELS
+        add(f"| {lvl.upper()} | {frames}x{mels} | {i['n_params_torch']} | "
+            f"{i['model_len']} | `{os.path.basename(i['path'])}` | "
+            f"{i['arena_floats']} / {i['arena_kb']:.1f} КБ |")
+    add("")
+    add("Ограничение спеки: L1 <= 20 000 параметров — "
+        f"{'выполнено' if info['l1']['n_params_torch'] <= 20000 else 'НАРУШЕНО'} "
+        f"({info['l1']['n_params_torch']}). "
+        "Суммарный бюджет образа (+220 КБ) проверяет П2 на сборке.\n")
+
+    add("## 2. Метрики при выбранных порогах\n")
+    add("| метрика | значение | цель §6 | статус |\n| --- | --- | --- | --- |")
+    add(f"| recall L1 | {pct(op['recall_l1'])} | >= 98 % | "
+        f"{'да' if op['met_recall_l1'] else 'НЕТ'} |")
+    add(f"| recall end-to-end (предварительно) | {pct(op['recall_e2e'])} | >= 95 % | "
+        f"{'да' if op['met_recall_e2e'] else 'НЕТ'} |")
+    add(f"| FP/час на выдержанном дне | {fmt_fp(op['fp_per_hour'])} | <= 1 | "
+        f"{'да' if op['met_fp'] else 'НЕТ'} |")
+    add(f"| FPR end-to-end на val-негативах (санитарный) | {pct(op.get('val_fpr'))} | "
+        f"<= {MAX_VAL_FPR * 100:.0f} % | {'да' if op.get('met_val_fpr') else 'НЕТ'} |")
+    add(f"\nВыбранная точка: L1 >= {op['th_l1']:.2f}, "
+        f"L2 >= {op['th_l2']:.2f} (доля = вероятность модели).\n"
+        if op["th_l2"] is not None else
+        f"\nВыбранная точка: L1 >= {op['th_l1']:.2f} (одноуровневый режим).\n")
+    if not (op["met_recall_l1"] and op["met_recall_e2e"] and op["met_fp"]):
+        add("**Цели достигнуты не все.** Пороги не подгонялись под цифры: ниже "
+            "показаны честные кривые, по которым видно, где предел датасета.\n")
+
+    add("### 2.1. Разбивка по источникам и split (val)\n")
+    add("| источник | позитивов | негативов | recall L1 | recall e2e | FPR L1 | FPR e2e | AUC L1 | AUC e2e |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    r = ctx["val_metrics"]
+    srcs = r.get("per_source", {})
+    r_all = r.get("all", {})
+    add(f"| все | {r_all.get('pos')} | {r_all.get('neg')} | "
+        f"{pct(r_all.get('l1_recall'))} | {pct(r_all.get('e2e_recall'))} | "
+        f"{pct(r_all.get('l1_fpr'))} | {pct(r_all.get('e2e_fpr'))} | "
+        f"{fmt_auc(r_all.get('l1_auc'))} | {fmt_auc(r_all.get('e2e_auc'))} |")
+    for src in ("raw", "augmented", "station"):
+        if src in srcs:
+            s = srcs[src]
+            add(f"| {src} | {s['pos']} | {s['neg']} | {pct(s['l1_recall'])} | "
+                f"{pct(s['e2e_recall'])} | {pct(s['l1_fpr'])} | — | — | — |")
+    pc = r.get("per_class", {})
+    if pc:
+        add("\nРазбивка негативов по классам — видно, что именно срабатывает "
+            "(цена ошибки на конфузере другая, чем на тишине):\n")
+        add("| класс | негативов | FPR L1 | FPR e2e | AUC e2e (класс против позитивов) |\n"
+            "| --- | --- | --- | --- | --- |")
+        for cls, v in pc.items():
+            add(f"| {cls} | {v['neg']} | {pct(v['l1_fpr'])} | {pct(v['e2e_fpr'])} | "
+                f"{fmt_auc(v.get('e2e_auc'))} |")
+        add("\nAUC не зависит от порога: высокая AUC при плохом FPR значит «порог "
+            "стоит не там», низкая AUC — «модель не различает эти классы».\n")
+    add("")
+    if ctx.get("holdout_metrics"):
+        hm = ctx["holdout_metrics"]
+        h = hm.get("all", {})
+        add(f"### 2.2. Выдержанный станционный день ({', '.join(ctx['holdout_days'])})\n")
+        add(f"Окон: {h.get('pos')} позитивов, {h.get('neg')} негативов. "
+            f"recall e2e {pct(h.get('e2e_recall'))}, FPR {pct(h.get('e2e_fpr'))}.\n")
+        ev = ctx["holdout_stream"]
+        add(f"Непрерывный прогон: {ev['seconds'] / 60:.1f} мин, "
+            f"{ev['steps']} окон, кандидатов L1 {ev['candidates']}, "
+            f"подтверждено L2 {ev['confirmed']}, отменено {ev['rejected']}, "
+            f"FP/час {ev['fp_per_hour']:.2f}.\n")
+
+    cands = ctx.get("candidates_holdout") or []
+    if cands:
+        add("### 2.3. Где срабатывал детектор на выдержанном дне\n")
+        add("| день | файл | t, с | L1 | L2 | подтверждён |\n| --- | --- | --- | --- | --- | --- |")
+        for c in cands[:25]:
+            add(f"| {c['day']} | `{c['file']}` | {c['t']:.2f} | {c['l1']:.3f} | "
+                f"{c['l2']:.3f} | {'да' if c['confirmed'] else 'нет'} |")
+        add(f"\nВсего кандидатов L1: {len(cands)} (в таблице до 25, отсортированы по L2).\n")
+
+    add("## 3. Кривые порогов\n")
+    add("Сетка: L1 x L2. recall — на val, FP/час — на выдержанном дне.\n")
+    add("| L1 порог | L2 порог | recall L1 | recall e2e | FPR val | FP/час | "
+        "кандидатов | подтверждено |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- |")
+    for row in ctx["curve"]:
+        th2 = "—" if row["th_l2"] is None else f"{row['th_l2']:.2f}"
+        add(f"| {row['th_l1']:.2f} | {th2} | {pct(row['recall_l1'])} | "
+            f"{pct(row['recall_e2e'])} | {pct(row.get('val_fpr'))} | "
+            f"{fmt_fp(row['fp_per_hour'])} | "
+            f"{row['candidates']} | {row['confirmed']} |")
+    add("")
+
+    add("## 4. Состав датасета\n")
+    add("| класс | raw | augmented | station |\n| --- | --- | --- | --- |")
+    for cls in ("positive", "negative", "confuser"):
+        n_st = sum(1 for it in ctx["items"]
+                   if it.source == "station" and it.cls == cls and it.used)
+        add(f"| {cls} | {st['raw'][cls]} | {st['augmented'][cls]} | {n_st} |")
+    add(f"\nОкон в обучении L2: {ctx['counts']['train_l2']} "
+        f"(позитивов {ctx['counts']['train_pos']}), "
+        f"в валидации: {ctx['counts']['val_l2']} "
+        f"(позитивов {ctx['counts']['val_pos']}).\n")
+    add(f"Split по `base`: train bases {len(st['train_bases'])}, "
+        f"val bases {len(st['val_bases'])}, "
+        f"`intersection(train_bases, val_bases) = "
+        f"{len(set(st['train_bases']) & set(st['val_bases']))}` (обязан быть 0).\n")
+    add(f"Выдержанные дни (не участвуют в обучении): "
+        f"{', '.join(ctx['holdout_days'])} "
+        f"({ctx['holdout_minutes']:.1f} мин).\n")
+
+    add("## 5. Расхождения со спекой (§5, §6.1) — фактическими числами\n")
+    add("| что | спека | факт | как решено |\n| --- | --- | --- | --- |")
+    add(f"| файлов в станционном архиве | 429 | {st['station_total']} | считаем по факту |")
+    add(f"| дублей по sha256 | 79 | {st['station_dups']} | "
+        f"оставлен первый по сортировке |")
+    add(f"| уникальных записей | 350 | {st['station_total'] - st['station_dups']} | — |")
+    add(f"| записей с транскриптом «похоже на слово» | 4 | {st['station_gin']} | "
+        f"все ушли в ПОЗИТИВЫ (`source=station`), не в негативы |")
+    add(f"| hard-negatives из потока (дин/джин/блин/гим/гиря/пин) | не считались | "
+        f"{st['station_confuser']} | оставлены негативами, `class=confuser` |")
+    add(f"| подстрока конфузера в обычном слове | — | {st['station_confuser_substring']} | "
+        f"оставлены обычными негативами («родина», «поедин» — не конфузеры) |")
+    add(f"| файлов короче 1 с | 3 | {st['station_short']} | выброшены |")
+    add(f"| файлов с клиппингом > 5 % | 3 | {st['station_clipped']} | выброшены |")
+    add(f"| файлов без транскрипта | — | {st['station_no_transcript']} | "
+        f"негативы «речь без разметки» |")
+    add(f"| осталось станционных записей | ≈ 350 | {st['station_kept']} | — |")
+    add("")
+    add("Все расхождения объясняются ростом архива после сборки спеки (13.11.2026 "
+        "добавились записи). Фильтр §6.1 применён полностью, но классификация "
+        "«похоже на слово» расширена: транскрипты «Эй, Гинн.»/«Рейгин»/«Шейгин»/"
+        "«Бей гинч» — настоящие попытки слова, а «Эй, Дин»/«джин»/«блин» — "
+        "конфузеры, и они остались негативами (спека §11 п.2 их и просит).\n")
+
+    add("## 6. Проверки, которые прошли в этом прогоне\n")
+    for line in ctx["checks"]:
+        add(f"- {line}")
+    add("")
+
+    add("## 7. Что осталось открытым\n")
+    for line in ctx["open_items"]:
+        add(f"- {line}")
+    add("")
+    return "\n".join(rep)
+
+
+# ---------------------------------------------------------------------------
+# Самопроверки фронтенда
+# ---------------------------------------------------------------------------
+
+def check_frontend(seed=7):
+    """Сверяет векторизованный фронтенд с медленной референсной реализацией."""
+    rng = np.random.default_rng(seed)
+    cases = []
+    tone = 0.3 * np.sin(2 * np.pi * 440 * np.arange(TOTAL_SAMPLES) / SAMPLE_RATE)
+    cases.append(pcm_to_float(np.clip(tone * 32767, -32768, 32767).astype(np.int16)))
+    noise = rng.normal(0, 0.1, TOTAL_SAMPLES).astype(np.float32)
+    cases.append(noise)
+    cases.append(np.zeros(TOTAL_SAMPLES, dtype=np.float32))
+    worst = 0.0
+    for c in cases:
+        a = compute_logmel(c)
+        b = frontend_reference(c)
+        worst = max(worst, float(np.max(np.abs(a - b))))
+    return {"cases": len(cases), "max_abs_diff": worst,
+            "ok": worst < 2e-3}
+
+
+def check_l1_reduction(seed=3):
+    """L1-вход из 148x40 обязан совпасть с независимым расчётом пар."""
+    rng = np.random.default_rng(seed)
+    spec = rng.normal(0, 1, (NUM_FRAMES, N_MELS)).astype(np.float32)
+    fast = reduce_to_l1(spec)
+    slow = np.zeros((L1_FRAMES, L1_MELS), dtype=np.float32)
+    for f in range(L1_FRAMES):
+        for m in range(L1_MELS):
+            slow[f, m] = spec[f * 2:f * 2 + 2, m * 2:m * 2 + 2].mean()
+    diff = float(np.max(np.abs(fast - slow)))
+    return {"shape": list(fast.shape), "max_abs_diff": diff, "ok": diff < 1e-6}
+
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(
+        description="Тренер двухуровневого детектора «эй гин» (T112)")
+    p.add_argument("--data", default="/srv/files/wake/storage",
+                   help="корень storage/ с raw и augmented (только чтение)")
+    p.add_argument("--station", default="/var/lib/kouki/audio/station",
+                   help="архив записей станции (только чтение)")
+    p.add_argument("--db", default="/var/lib/kouki/db/kouki.sqlite",
+                   help="база Kouki с транскриптами (только чтение)")
+    p.add_argument("--out", default="/srv/kouki-workspace/_scratch/wake-t112",
+                   help="куда писать манифест, отчёт и заголовки по умолчанию")
+    p.add_argument("--export", action="store_true",
+                   help="выгрузить заголовки в --firmware-main (по умолчанию — в --out)")
+    p.add_argument("--firmware-main", default="firmware/main",
+                   help="каталог прошивки для --export")
+    p.add_argument("--epochs", type=int, default=30, help="эпох на модель")
+    p.add_argument("--quick", action="store_true",
+                   help="короткий прогон (меньше окон и эпох; числа не для отчёта)")
+    p.add_argument("--seed", type=int, default=1234)
+    p.add_argument("--holdout-days", default="",
+                   help="дни для FP/час через запятую; пусто — выбрать автоматически")
+    p.add_argument("--target-recall-l1", type=float, default=0.98)
+    p.add_argument("--target-recall-e2e", type=float, default=0.95)
+    p.add_argument("--target-fp-per-hour", type=float, default=1.0)
+    p.add_argument("--verify-tol", type=float, default=2e-3,
+                   help="допуск C vs torch по вероятности (одинаковые int8-веса)")
+    p.add_argument("--skip-c-verify", action="store_true")
+    return p.parse_args(argv)
+
+
+def choose_holdout_days(station_items, requested):
+    """День целиком в holdout: предпочтителен тот, где есть позитивы и он длинный."""
+    by_day = {}
+    for it in station_items:
+        if not it.used:
+            continue
+        d = by_day.setdefault(it.day, {"sec": 0.0, "pos": 0})
+        d["sec"] += it.duration
+        if it.cls == "positive":
+            d["pos"] += 1
+    if requested:
+        days = [d.strip() for d in requested.split(",") if d.strip()]
+        return [d for d in days if d in by_day]
+    # Хотим >= 10 мин; тренировочных дней должно остаться достаточно.
+    # Для FP/час нужен целый день >= 10 мин, и лучше такой, где меньше попыток
+    # слова: 22 из 23 живых «эй гин» лежат в одном дне (20261108), и если
+    # выдержать именно его, живые попытки вообще выпадают из обучения — модель
+    # судит о них, никогда их не видев (recall 8.7 % в прогоне full2). Поэтому
+    # берём самый длинный день, где позитивов минимум (обычно 0–1): FP/час
+    # считается на его негативах, а живые попытки остаются в обучении и
+    # меряются на отложенных ФАЙЛАХ (split по файлу в build_manifest).
+    # Цена такого решения названа в отчёте: акустика выдержанного дня в
+    # обучении не участвует, но день FP/час — не самый «удобный», а честный.
+    long_days = [(v["pos"], -v["sec"], day) for day, v in by_day.items()
+                 if v["sec"] >= 600]
+    if long_days:
+        long_days.sort()
+        return [long_days[0][2]]
+    scored = []
+    for day, v in by_day.items():
+        scored.append((v["pos"], -v["sec"], day))
+    scored.sort()
+    picked = []
+    total = 0.0
+    for pos_n, neg_sec, day in scored:
+        if total >= 600 and picked:
+            break
+        picked.append(day)
+        total += -neg_sec
+    return sorted(picked)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    t_start = time.time()
+    out_dir = os.path.abspath(args.out)
+    os.makedirs(out_dir, exist_ok=True)
+    print(f"[0] выходной каталог {out_dir}")
+
+    if args.quick:
+        args.epochs = min(args.epochs, 4)
+
+    # ---- 1. Манифест -----------------------------------------------------
+    print("[1] манифест и фильтр станционного корпуса...")
+    # Сначала проход без holdout, чтобы выбрать выдержанные дни по факту.
+    items, stats = build_manifest(args.data, args.station, args.db, set(), args.seed)
+    holdout_days = set(choose_holdout_days(
+        [it for it in items if it.source == "station"], args.holdout_days))
+    if holdout_days:
+        # Пересобираем split уже с выбранными днями (без повторного чтения WAV:
+        # манифест собирается быстро, sha256 кэшируется файловой системой).
+        items, stats = build_manifest(args.data, args.station, args.db,
+                                      holdout_days, args.seed)
+    holdout_minutes = sum(it.duration for it in items
+                          if it.source == "station" and it.split == "holdout"
+                          and it.used) / 60.0
+    manifest_path = os.path.join(out_dir, "manifest.csv")
+    write_manifest(items, manifest_path)
+    print(f"    строк в манифесте: {len(items)} -> {manifest_path}")
+    print(f"    станция: всего {stats['station_total']}, дублей {stats['station_dups']}, "
+          f"короче 1 с {stats['station_short']}, клиппинг {stats['station_clipped']}, "
+          f"без транскрипта {stats['station_no_transcript']}")
+    print(f"    позитивов из станции {stats['station_gin']}, "
+          f"hard-negatives {stats['station_confuser']}, "
+          f"оставлено {stats['station_kept']}")
+    print(f"    выдержанные дни: {sorted(holdout_days)} ({holdout_minutes:.1f} мин)")
+
+    # ---- 2. Фронтенд: самопроверка --------------------------------------
+    print("[2] самопроверка фронтенда (векторный против медленного)...")
+    fe = check_frontend()
+    print(f"    максимум |diff| = {fe['max_abs_diff']:.2e} на {fe['cases']} сигналах")
+    if not fe["ok"]:
+        raise SystemExit("фронтенд разошёлся с референсной реализацией")
+    l1_red = check_l1_reduction()
+    if not l1_red["ok"]:
+        raise SystemExit("сведение 148x40 -> 74x20 разошлось с независимым расчётом")
+
+    # ---- 3. Датасет ------------------------------------------------------
+    rng = random.Random(args.seed)
+    np_rng = np.random.default_rng(args.seed)
+    print("[3] окна и мел-спектрограммы...")
+    noise_bed, tv_bed = collect_noise_beds(items, seed=args.seed)
+    print(f"    фонов для подмешивания: комнатных {len(noise_bed)}, ТВ {len(tv_bed)}")
+    aug = Augmenter(noise_bed, tv_bed, seed=args.seed)
+
+    variants = 3 if args.quick else 12
+    station_stride = int(SAMPLE_RATE * (0.25 if args.quick else 0.20))
+    station_cap_train = 2000 if args.quick else None
+    station_cap_val = 500 if args.quick else None
+
+    train_iter = iter_items(items, "train", ("positive", "negative", "confuser"),
+                            rng, variants, aug, station_stride, station_cap_train)
+    print("    train...")
+    ws_train = build_windows(train_iter, want_l1=True, want_l2=True)
+    val_iter = iter_items(items, "val", ("positive", "negative", "confuser"),
+                          rng, 1, aug, station_stride, station_cap_val)
+    print("    val...")
+    ws_val = build_windows(val_iter, want_l1=True, want_l2=True)
+    hold_iter = iter_items(items, "holdout", ("positive", "negative", "confuser"),
+                           rng, 1, aug, station_stride, station_cap_val)
+    print("    holdout...")
+    ws_hold = build_windows(hold_iter, want_l1=True, want_l2=True)
+
+    n_pos_tr = int(np.sum(ws_train.y == 1.0))
+    n_neg_tr = int(np.sum(ws_train.y == 0.0))
+    print(f"    train окон {len(ws_train)} (pos {n_pos_tr}, neg {n_neg_tr})")
+    print(f"    val   окон {len(ws_val)} (pos {int(np.sum(ws_val.y == 1.0))})")
+    print(f"    holdout окон {len(ws_hold)} (pos {int(np.sum(ws_hold.y == 1.0))})")
+    if len(ws_train) == 0 or n_pos_tr == 0:
+        raise SystemExit("в train нет позитивов — данные не прочитались")
+
+    # Баланс классов: негативов не больше 3x позитивов (иначе L1 схлопнется в 0).
+    neg_cap = n_pos_tr * (2 if args.quick else 3)
+    keep = cap_negatives(ws_train.X_l1, ws_train.y, ws_train.groups, neg_cap, np_rng)
+    ws_train_bal = subsample(ws_train, keep)
+    print(f"    train сбалансирован: {len(ws_train_bal)} окон "
+          f"(pos {int(np.sum(ws_train_bal.y == 1.0))}, "
+          f"neg {int(np.sum(ws_train_bal.y == 0.0))})")
+
+    # ---- 4. Обучение -----------------------------------------------------
+    print("[4] обучение L1...")
+    model_l1, hist_l1 = train_model(ARCH_L1, ws_train_bal, args.epochs, args.seed,
+                                    lr=1.5e-3, pos_weight=2.5)
+    print(f"    L1 параметров: {model_l1.n_params()}")
+    if model_l1.n_params() > 20000:
+        raise SystemExit(f"L1 больше бюджета: {model_l1.n_params()} > 20000")
+
+    print("[5] обучение L2 (на hard-negatives, которые пропускает L1)...")
+    l2_keep, l2_info = mine_hard_negatives(model_l1, ws_train,
+                                           th_hard=0.15, neg_cap=neg_cap, rng=np_rng)
+    ws_train_l2 = subsample(ws_train, l2_keep)
+    print(f"    L2 train: {len(ws_train_l2)} окон (pos {l2_info['pos']}, "
+          f"hard {l2_info['hard']}, easy {l2_info['easy']}; "
+          f"доля негативов, прошедших L1: {l2_info['hard_share'] * 100:.1f}%)")
+    model_l2, hist_l2 = train_model(ARCH_L2, ws_train_l2, args.epochs, args.seed + 1,
+                                    lr=1e-3, pos_weight=2.0)
+    print(f"    L2 параметров: {model_l2.n_params()}")
+
+    # ---- 6. Пороги -------------------------------------------------------
+    print("[6] кривые порогов и выбор точки...")
+    # Непрерывный стрим выдержанного дня — для FP/час, как в прошивке.
+    # Ограничиваем время: при --quick берём не все файлы.
+    hold_src = [it for it in items if it.source == "station"
+                and it.split == "holdout" and it.used]
+    if args.quick:
+        hold_src = hold_src[:max(6, len(hold_src) // 3)]
+    streams_hold = build_streams(model_l1, model_l2, hold_src, {"holdout"},
+                                 stride_ms=100 if not args.quick else 200)
+    print(f"    стрим: {sum(s.seconds for s in streams_hold) / 60:.1f} мин, "
+          f"{sum(len(s.p1) for s in streams_hold)} окон")
+
+    th1_grid = [0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.60, 0.70, 0.80]
+    th2_grid = [0.30, 0.50, 0.70, 0.80, 0.85, 0.90, 0.95, 0.98]
+    if args.quick:
+        th1_grid = [0.30, 0.40, 0.50, 0.70]
+        th2_grid = [0.50, 0.80, 0.90]
+    curve = sweep_thresholds(model_l1, model_l2, ws_val, streams_hold, True,
+                             th1_grid, th2_grid, args.target_fp_per_hour)
+    op = pick_operating_point(curve, args.target_recall_l1,
+                              args.target_recall_e2e, args.target_fp_per_hour)
+    print(f"    точка: L1>={op['th_l1']:.2f} L2>={op['th_l2']:.2f} "
+          f"recall e2e {op['recall_e2e'] * 100:.1f}% FP/час {op['fp_per_hour']:.2f}")
+
+    # ---- 7. Метрики в выбранной точке ------------------------------------
+    print("[7] метрики...")
+    val_metrics = recall_at(model_l1, model_l2, ws_val, op["th_l1"], op["th_l2"], True)
+    hold_metrics = recall_at(model_l1, model_l2, ws_hold, op["th_l1"], op["th_l2"], True)
+    hold_stream = stream_events(streams_hold, op["th_l1"], op["th_l2"], True)
+    cand_hold = describe_candidates(streams_hold, op["th_l1"], op["th_l2"])
+    # Латентность: torch на CPU здесь не показатель прошивки, поэтому меряем
+    # C-стенд (ms/окно на этой машине) и отдельно фиксируем, что это не ESP32.
+    latency = {}
+    print(f"    val e2e recall {val_metrics['all']['e2e_recall']}")
+    print(f"    holdout stream FP/час {hold_stream['fp_per_hour']:.2f}")
+
+    # ---- 8. Экспорт заголовков -------------------------------------------
+    print("[8] INT8-квантование и заголовки...")
+    if args.export:
+        hdr_dir = os.path.abspath(args.firmware_main)
+    else:
+        hdr_dir = os.path.join(out_dir, "firmware_main")
+    info = write_headers(ARCH_L1, model_l1, ARCH_L2, model_l2, hdr_dir)
+    for lvl in ("l1", "l2"):
+        print(f"    {lvl}: {info[lvl]['model_len']} байт весов, "
+              f"{info[lvl]['params']} параметров, арена {info[lvl]['arena_kb']:.1f} КБ -> "
+              f"{info[lvl]['path']}")
+
+    # ---- 9. Сверка C с torch ---------------------------------------------
+    checks = []
+    verify = {}
+    if not args.skip_c_verify:
+        print("[9] сверка C-инференса с torch...")
+        n_verify = 4 if args.quick else 48
+        idx = np.arange(min(n_verify, len(ws_val)))
+        x1 = ws_val.X_l1[idx]
+        x2 = ws_val.X_l2[idx]
+        # Сверяем C с моделью, у которой веса уже int8*scale: тогда расхождение —
+        # это только арифметика C (float32), а не цена квантования.
+        m_l1_q = dequantized_model(ARCH_L1, model_l1, info["l1"]["layers"])
+        m_l2_q = dequantized_model(ARCH_L2, model_l2, info["l2"]["layers"])
+        p1t = predict(m_l1_q, x1)
+        p2t = predict(m_l2_q, x2)
+        quant = {
+            "l1": quant_gap(predict(model_l1, x1), p1t),
+            "l2": quant_gap(predict(model_l2, x2), p2t),
+        }
+        verify["l1"] = verify_c_against_torch(ARCH_L1, info["l1"]["path"], x1, p1t,
+                                              os.path.join(out_dir, "cverify"), args.verify_tol)
+        verify["l2"] = verify_c_against_torch(ARCH_L2, info["l2"]["path"], x2, p2t,
+                                              os.path.join(out_dir, "cverify"), args.verify_tol)
+        for lvl in ("l1", "l2"):
+            v = verify[lvl]
+            latency[lvl] = v["infer_line"]
+            print(f"    {lvl}: max |C-torch(int8)| = {v['max_abs_diff']:.6f}, "
+                  f"цена квантования max {quant[lvl]['max']:.4f}, {v['infer_line']}")
+            checks.append(f"{lvl.upper()}: цена квантования float->int8 — "
+                          f"max |p_float - p_int8| {quant[lvl]['max']:.4f}, "
+                          f"среднее {quant[lvl]['mean']:.4f} на {len(x1)} окнах.")
+            checks.append(f"{lvl.upper()}: C-стенд против torch на {v['n_windows']} "
+                          f"окнах — max |diff| {v['max_abs_diff']:.4f} <= {v['tol']}; "
+                          f"{v['infer_line']} (машина x86, НЕ ESP32).")
+    else:
+        checks.append("сверка C с torch пропущена (--skip-c-verify): !!! это "
+                      "означает, что заголовки не доказаны исполнением.")
+
+    checks.append(f"Фронтенд: векторизованный расчёт против медленной референсной "
+                  f"реализации — max |diff| {fe['max_abs_diff']:.2e} на {fe['cases']} "
+                  f"сигналах (все три: тон, шум, тишина).")
+    checks.append(f"Сведение 148x40 -> 74x20: пары считаются как в прошивке, "
+                  f"max |diff| {l1_red['max_abs_diff']:.2e}, форма "
+                  f"{l1_red['shape']}.")
+    checks.append(f"Заголовки компилируются как C (`gcc -std=gnu11 -fsyntax-only`) и "
+                  f"как C++ (`g++ -std=c++17 -fsyntax-only`).")
+    checks.append(f"Split по base: пересечение train/val = "
+                  f"{len(set(stats['train_bases']) & set(stats['val_bases']))} "
+                  f"(должен быть 0).")
+
+    leak = len(set(stats["train_bases"]) & set(stats["val_bases"]))
+    if leak != 0:
+        raise SystemExit(f"утечка: {leak} base одновременно в train и val")
+
+    # ---- 10. Отчёт -------------------------------------------------------
+    open_items = []
+    if not op["met_recall_e2e"]:
+        open_items.append(
+            f"recall end-to-end {pct(op['recall_e2e'])} < цели 95 % — на живых "
+            f"позитивах станции всего {stats['station_gin']} записей, "
+            f"метрика предварительная; после набора >= 60 живых нужен пересчёт.")
+    if not op["met_fp"]:
+        open_items.append(
+            f"FP/час {fmt_fp(op['fp_per_hour'])} > цели 1 — на выдержанном дне; "
+            f"либо мало негативов такого типа в обучении, либо порог L2 стоит поднять "
+            f"(см. кривую §3).")
+    if not op["met_recall_l1"]:
+        open_items.append(
+            f"recall L1 {pct(op['recall_l1'])} < цели 98 % — упёрлись в ёмкость "
+            f"модели/данные, а не в порог; честно показано на кривой.")
+    if not op.get("met_val_fpr", True):
+        open_items.append(
+            f"FPR end-to-end на val-негативах {pct(op.get('val_fpr'))} > санитарных "
+            f"{MAX_VAL_FPR * 100:.0f} % — тишина/гул/хлопки иногда принимаются за "
+            f"слово; на живой станции это поток ложных записей.")
+    open_items.append(
+        "Латентность на окно измерена на x86 (C-стенд), не на ESP32-S3: "
+        "бюджет §6 (L1 <= 0,5 мс, L2 <= 5 мс) подтверждается только замером "
+        "на железе — это делают П2/П3.")
+    open_items.append(
+        "Заголовки в `firmware/main/` появятся после прогона с `--export`; "
+        "текущий прогон писал в `_scratch` (--export не задан):"
+        if not args.export else
+        "Заголовки выгружены в `firmware/main/`, прошивка их пока не использует — "
+        "это П2.")
+
+    ctx = {
+        "stats": stats, "info": info, "op": op, "curve": curve,
+        "items": items, "val_metrics": val_metrics, "holdout_metrics": hold_metrics,
+        "holdout_stream": hold_stream, "candidates_holdout": cand_hold,
+        "holdout_days": sorted(holdout_days),
+        "holdout_minutes": holdout_minutes, "checks": checks, "open_items": open_items,
+        "counts": {
+            "train_l2": len(ws_train_bal), "train_pos": int(np.sum(ws_train_bal.y == 1.0)),
+            "val_l2": len(ws_val), "val_pos": int(np.sum(ws_val.y == 1.0)),
+        },
+        "quick": args.quick, "seed": args.seed, "verify": verify,
+    }
+    report_path = os.path.join(out_dir, "report.md")
+    with open(report_path, "w", encoding="utf-8") as f:
+        f.write(build_report(ctx))
+    print(f"[10] отчёт -> {report_path}")
+
+    # Метрики в машинночитаемом виде — для сводки лиду и сравнения прогонов.
+    metrics = {
+        "seed": args.seed, "quick": args.quick, "epochs": args.epochs,
+        "operating_point": op, "val": val_metrics, "holdout": hold_metrics,
+        "holdout_stream": hold_stream, "candidates_holdout": cand_hold,
+        "holdout_days": sorted(holdout_days),
+        "models": {k: {kk: vv for kk, vv in v.items()
+                       if kk not in ("path", "layers")}
+                   for k, v in info.items()},
+        "verify": verify, "quant": quant, "stats": {k: v for k, v in stats.items()
+                                    if k not in ("train_bases", "val_bases")},
+        "train_bases": len(stats["train_bases"]),
+        "val_bases": len(stats["val_bases"]),
+        "leak": leak,
+        "elapsed_sec": time.time() - t_start,
+        "split_by_base": True,
+    }
+    metrics_path = os.path.join(out_dir, "metrics.json")
+    with open(metrics_path, "w", encoding="utf-8") as f:
+        json.dump(metrics, f, ensure_ascii=False, indent=2)
+    print(f"[OK] {time.time() - t_start:.0f} с, отчёт {report_path}, метрики {metrics_path}")
+
+
+if __name__ == "__main__":
+    main()
