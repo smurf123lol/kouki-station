@@ -14,4 +14,6 @@
 Сценарии `boot`, `ui-touch` и `network-roundtrip` фикстур не требуют.
 Микрофонные записи появились в П3 (`mic/ey_gin.wav` для `wake`), а в П4 к ним
 добавились `mic/bystander_speech.wav` (для `wake-false-positive`) и
-`mic/followup_speech.wav` (для `followup`).
+`mic/followup_speech.wav` (для `followup`). В T112 добавился
+`mic/bystander_tv.wav` — та же посторонняя речь, ослабленная на 20 дБ до уровня
+фона ТВ (см. `mic/README.md`).
