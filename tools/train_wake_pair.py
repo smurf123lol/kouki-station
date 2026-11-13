@@ -64,6 +64,13 @@ import time
 import wave
 from dataclasses import dataclass, field
 
+# Воспроизводимость: потоки BLAS/OpenMP и алгоритмы torch обязаны быть
+# фиксированы ДО импорта torch, иначе один и тот же seed даёт разные модели
+# (проверено: два прогона расходились в порогах и метриках).
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 import numpy as np
 from scipy import signal
 import torch
@@ -167,6 +174,12 @@ def compute_logmel_batch(windows):
 
 
 def compute_logmel(pcm):
+    """mel-спектрограмма одного окна: (148, 40), нормированная (x-mean)/std.
+
+    ВХОД ДОЛЖЕН БЫТЬ РОВНО 24000 СЭМПЛОВ (148 кадров по 160 при кадре 480):
+    паддинга здесь нет, `compute_logmel_batch` падает на reshape, если сэмплов
+    другое число. Обрезать/дополнить окно — дело `place_in_window`.
+    """
     return compute_logmel_batch(np.asarray(pcm, dtype=np.float32)[None, :])[0]
 
 
@@ -924,8 +937,31 @@ def subsample(ws, idx):
 # Обучение
 # ---------------------------------------------------------------------------
 
-def train_model(arch, ws, epochs, seed, lr=1e-3, batch=64, pos_weight=2.0, verbose=True):
+def configure_determinism(seed):
+    """Фиксирует всё, что влияет на повторяемость обучения на CPU.
+
+    Одного `torch.manual_seed` мало: порядок суммирования в BLAS/OpenMP и
+    недетерминированные ядра дают другой градиент, и при том же seed выходят
+    разные веса. Тогда закоммиченные заголовки невоспроизводимы — это и нашёл
+    ревьюер (его прогон дал пороги 0.50/0.30 вместо 0.20/0.30).
+    """
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    torch.set_num_threads(1)
     torch.manual_seed(seed)
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    try:
+        torch.backends.mkldnn.enabled = False
+    except Exception:
+        pass
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+
+
+def train_model(arch, ws, epochs, seed, lr=1e-3, batch=64, pos_weight=2.0, verbose=True):
+    configure_determinism(seed)
     model = WakeNet(arch)
     X = torch.from_numpy(ws.X_l1 if arch["name"] == "l1" else ws.X_l2)
     y = torch.from_numpy(ws.y).unsqueeze(1)
@@ -1798,6 +1834,36 @@ def fmt_auc(v):
     return "—" if v is None else f"{v:.4f}"
 
 
+def band_table(curve, band, target_fp_per_hour):
+    """По каждой точке полосы L1 — лучшая по recall e2e строка при FP/час в цели.
+
+    Нужна, чтобы в отчёте были видны ВСЕ точки полосы спеки §6, а не только
+    выбранная: иначе нельзя понять, дорого ли сужение полосы стоило.
+    """
+    by_th = {}
+    for r in curve:
+        by_th.setdefault(r["th_l1"], []).append(r)
+    out = []
+    for th1 in sorted(by_th):
+        rows = by_th[th1]
+        ok = [r for r in rows if r["fp_per_hour"] <= target_fp_per_hour]
+        if ok:
+            best = max(ok, key=lambda r: (r["recall_e2e"], -r["fp_per_hour"]))
+            out.append({"th_l1": th1, "th_l2": best["th_l2"],
+                        "recall_l1": best["recall_l1"],
+                        "recall_e2e": best["recall_e2e"],
+                        "fp_per_hour": best["fp_per_hour"],
+                        "in_target": True})
+        else:
+            best = min(rows, key=lambda r: (r["fp_per_hour"], -r["recall_e2e"]))
+            out.append({"th_l1": th1, "th_l2": best["th_l2"],
+                        "recall_l1": best["recall_l1"],
+                        "recall_e2e": best["recall_e2e"],
+                        "fp_per_hour": best["fp_per_hour"],
+                        "in_target": False})
+    return out
+
+
 def build_report(ctx):
     """Собирает report.md из уже посчитанных чисел. Ничего не пересчитывает."""
     st = ctx["stats"]
@@ -1840,10 +1906,15 @@ def build_report(ctx):
         f"{'да' if op['met_fp'] else 'НЕТ'} |")
     add(f"| FPR end-to-end на val-негативах (санитарный) | {pct(op.get('val_fpr'))} | "
         f"<= {MAX_VAL_FPR * 100:.0f} % | {'да' if op.get('met_val_fpr') else 'НЕТ'} |")
-    add(f"\nВыбранная точка: L1 >= {op['th_l1']:.2f}, "
-        f"L2 >= {op['th_l2']:.2f} (доля = вероятность модели).\n"
-        if op["th_l2"] is not None else
-        f"\nВыбранная точка: L1 >= {op['th_l1']:.2f} (одноуровневый режим).\n")
+    band = ctx["l1_band"]
+    th1_pct = op["th_l1"] * 100.0
+    th2_pct = None if op["th_l2"] is None else op["th_l2"] * 100.0
+    add(f"\nВыбранная точка: **L1 >= {op['th_l1']:.2f} ({th1_pct:.0f} %)**, "
+        + (f"**L2 >= {op['th_l2']:.2f} ({th2_pct:.0f} %)** " if th2_pct is not None
+           else "")
+        + "(доля вероятности; прошивка сравнивает проценты, §7).\n")
+    add(f"Полоса поиска порога L1: {band[0] * 100:.0f}—{band[1] * 100:.0f} % "
+        f"(спека §6, стр. 130) — точка вне полосы не ищется.\n")
     if not (op["met_recall_l1"] and op["met_recall_e2e"] and op["met_fp"]):
         add("**Цели достигнуты не все.** Пороги не подгонялись под цифры: ниже "
             "показаны честные кривые, по которым видно, где предел датасета.\n")
@@ -1909,6 +1980,17 @@ def build_report(ctx):
             f"{row['candidates']} | {row['confirmed']} |")
     add("")
 
+    add("### 3.1. Точки полосы L1 по отдельности\n")
+    add("Для каждой точки полосы — лучшая строка при FP/час в цели (иначе — "
+        "минимальный FP/час). Видно цену сужения полосы.\n")
+    add("| L1, % | L1, доля | L2, доля | recall L1 | recall e2e | FP/час | FP/час в цели |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |")
+    for row in ctx["band_rows"]:
+        add(f"| {row['th_l1'] * 100:.0f} | {row['th_l1']:.2f} | {row['th_l2']:.2f} | "
+            f"{pct(row['recall_l1'])} | {pct(row['recall_e2e'])} | "
+            f"{fmt_fp(row['fp_per_hour'])} | {'да' if row['in_target'] else 'нет'} |")
+    add("")
+
     add("## 4. Состав датасета\n")
     add("| класс | raw | augmented | station |\n| --- | --- | --- | --- |")
     for cls in ("positive", "negative", "confuser"):
@@ -1944,6 +2026,22 @@ def build_report(ctx):
     add(f"| файлов без транскрипта | — | {st['station_no_transcript']} | "
         f"негативы «речь без разметки» |")
     add(f"| осталось станционных записей | ≈ 350 | {st['station_kept']} | — |")
+    add(f"| порог L1 | полоса 0,35—0,45 (§6) | выбран "
+        f"{op['th_l1']:.2f} ({th1_pct:.0f} %) | поиск ограничен полосой "
+        f"`--l1-band {band[0] * 100:.0f},{band[1] * 100:.0f}` |")
+    add(f"| дефолты порогов §7 | 45 / 90 (%) | "
+        f"{th1_pct:.0f} / {th2_pct:.0f} (%) | прошивка сравнивает проценты: "
+        f"`prob*100 >= threshold`, поэтому доля 0,45 == дефолт 45 |")
+    if op["th_l2"] is not None:
+        at90 = [r for r in ctx["curve"] if abs(r["th_l1"] - op["th_l1"]) < 1e-9
+                and r["th_l2"] is not None and abs(r["th_l2"] - 0.90) < 1e-9]
+        if at90:
+            r90 = at90[0]
+            add(f"| порог L2 на дефолте §7 (90 %) | — | "
+                f"выбран {th2_pct:.0f} %, на 90 % recall e2e "
+                f"{pct(r90['recall_e2e'])}, FP/час {fmt_fp(r90['fp_per_hour'])} | "
+                f"FP/час на выдержанном дне не различает порог L2 (0 при всех), "
+                f"поэтому по правилу §6 «максимальный recall» выбран низ 0,30 |")
     add("")
     add("Все расхождения объясняются ростом архива после сборки спеки (13.11.2026 "
         "добавились записи). Фильтр §6.1 применён полностью, но классификация "
@@ -1956,7 +2054,19 @@ def build_report(ctx):
         add(f"- {line}")
     add("")
 
-    add("## 7. Что осталось открытым\n")
+    add("## 7. Воспроизводимость\n")
+    add("Один seed (`--seed`) обязан давать одну и ту же модель. Для этого перед "
+        "импортом torch выставляются `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, "
+        "`OPENBLAS_NUM_THREADS=1`, затем `torch.set_num_threads(1)`, "
+        "`torch.use_deterministic_algorithms(True, warn_only=True)` и выключен "
+        "`mkldnn`. Одного `torch.manual_seed` мало: порядок суммирования в "
+        "BLAS/OpenMP давал другие веса при том же seed — из-за этого ревьюер "
+        "получил другую рабочую точку.\n")
+    add("Проверка: два полных прогона подряд с одним `--seed`, сравнение md5 "
+        "`wake_model_ey_gin_l1.h`/`_l2.h` и порогов. Доказательство прогонов — "
+        "`_scratch/wake-t112/determinism.md`.\n")
+
+    add("## 8. Что осталось открытым\n")
     for line in ctx["open_items"]:
         add(f"- {line}")
     add("")
@@ -2002,6 +2112,50 @@ def check_l1_reduction(seed=3):
 # main
 # ---------------------------------------------------------------------------
 
+def threshold_note(band, op, curve, target_fp_per_hour):
+    """Текст о согласовании выбранной точки с полосой §6 и дефолтами §7."""
+    rows = band_table(curve, band, target_fp_per_hour)
+    lines = []
+    th1_pct = op["th_l1"] * 100.0
+    inside = band[0] - 1e-9 <= op["th_l1"] <= band[1] + 1e-9
+    lines.append(f"полоса §6: {band[0] * 100:.0f}—{band[1] * 100:.0f} %; "
+                 f"выбрано L1 {op['th_l1']:.2f} ({th1_pct:.0f} %) — "
+                 f"{'внутри полосы' if inside else 'ВНЕ ПОЛОСЫ'}")
+    for r in rows:
+        tail = "в цели FP/час" if r["in_target"] else "FP/час выше цели"
+        lines.append(f"L1 {r['th_l1'] * 100:.0f} %: recall e2e "
+                     f"{r['recall_e2e'] * 100:.2f} %, FP/час "
+                     f"{r['fp_per_hour']:.2f} ({tail})")
+    return lines
+
+
+def parse_l1_band(text):
+    """Полоса порога L1 из CLI: проценты «35,45» -> доли (0.35, 0.45)."""
+    parts = [p.strip() for p in str(text).replace(";", ",").split(",") if p.strip()]
+    if len(parts) != 2:
+        raise SystemExit(f"--l1-band: нужно два числа в процентах, получено {text!r}")
+    lo, hi = sorted(float(x) / 100.0 for x in parts)
+    if not (0.0 < lo < hi < 1.0):
+        raise SystemExit(f"--l1-band: полоса должна быть внутри (0, 100), "
+                         f"получено {text!r}")
+    return lo, hi
+
+
+def l1_grid_in_band(band, step=0.05):
+    """Точки сетки порога L1 внутри полосы, границы обязательно включены."""
+    lo, hi = band
+    pts = []
+    t = lo
+    while t <= hi + 1e-9:
+        pts.append(round(t, 4))
+        t += step
+    if not pts or abs(pts[0] - lo) > 1e-9:
+        pts.insert(0, round(lo, 4))
+    if abs(pts[-1] - hi) > 1e-9:
+        pts.append(round(hi, 4))
+    return pts
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
         description="Тренер двухуровневого детектора «эй гин» (T112)")
@@ -2023,6 +2177,9 @@ def parse_args(argv=None):
     p.add_argument("--seed", type=int, default=1234)
     p.add_argument("--holdout-days", default="",
                    help="дни для FP/час через запятую; пусто — выбрать автоматически")
+    p.add_argument("--l1-band", default="35,45",
+                   help="полоса порога L1 в процентах, как в спеке §6 (35—45); "
+                        "вне полосы точка не ищется")
     p.add_argument("--target-recall-l1", type=float, default=0.98)
     p.add_argument("--target-recall-e2e", type=float, default=0.95)
     p.add_argument("--target-fp-per-hour", type=float, default=1.0)
@@ -2083,6 +2240,11 @@ def main(argv=None):
 
     if args.quick:
         args.epochs = min(args.epochs, 4)
+
+    configure_determinism(args.seed)
+    print(f"    детерминизм: torch threads {torch.get_num_threads()}, "
+          f"deterministic_algorithms выключен у недетерминированных ядер "
+          f"(warn_only), mkldnn off")
 
     # ---- 1. Манифест -----------------------------------------------------
     print("[1] манифест и фильтр станционного корпуса...")
@@ -2193,11 +2355,18 @@ def main(argv=None):
     print(f"    стрим: {sum(s.seconds for s in streams_hold) / 60:.1f} мин, "
           f"{sum(len(s.p1) for s in streams_hold)} окон")
 
-    th1_grid = [0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.60, 0.70, 0.80]
+    # Полоса порога L1 задана спекой §6 (0,35—0,45, на стр. 130): вне её точку
+    # не ищем, даже если там recall выше. Причина не в удобстве: прошивка
+    # сравнивает вероятность в процентах с Kconfig-дефолтом 45 (§7), и точка
+    # 0,20 сделала бы опубликованные метрики недействительными для дефолтной
+    # сборки. Аргумент --l1-band позволяет полосу сузить/расширить осознанно.
+    band = parse_l1_band(args.l1_band)
+    th1_grid = l1_grid_in_band(band)
     th2_grid = [0.30, 0.50, 0.70, 0.80, 0.85, 0.90, 0.95, 0.98]
     if args.quick:
-        th1_grid = [0.30, 0.40, 0.50, 0.70]
         th2_grid = [0.50, 0.80, 0.90]
+    print(f"    полоса L1: {band[0] * 100:.0f}—{band[1] * 100:.0f} %, "
+          f"сетка {[round(t * 100) for t in th1_grid]} %")
     curve = sweep_thresholds(model_l1, model_l2, ws_val, streams_hold, True,
                              th1_grid, th2_grid, args.target_fp_per_hour)
     op = pick_operating_point(curve, args.target_recall_l1,
@@ -2304,6 +2473,24 @@ def main(argv=None):
             f"FPR end-to-end на val-негативах {pct(op.get('val_fpr'))} > санитарных "
             f"{MAX_VAL_FPR * 100:.0f} % — тишина/гул/хлопки иногда принимаются за "
             f"слово; на живой станции это поток ложных записей.")
+    band_rows = band_table(curve, band, args.target_fp_per_hour)
+    ok_rows = [r for r in band_rows if r["in_target"]]
+    if ok_rows and max(r["recall_e2e"] for r in ok_rows) < (
+            op["recall_e2e"] + 1e-9) and op["th_l1"] < band[0] - 1e-9:
+        open_items.append(
+            f"точка вне полосы §6 (L1 {op['th_l1']:.2f}) давала recall e2e "
+            f"{pct(op['recall_e2e'])} — полоса сужает выбор сознательно, "
+            f"это цена согласованности с дефолтом прошивки 45 %.")
+    if (op["th_l2"] is not None and op["th_l2"] < 0.85
+            and op["met_fp"]):
+        open_items.append(
+            f"FP/час на выдержанном дне ({fmt_fp(op['fp_per_hour'])}) не различает "
+            f"порог L2: при L2 0,30…0,98 он остаётся 0 — день короткий "
+            f"({holdout_minutes:.1f} мин) и в нём мало «похожих» звуков. "
+            f"Поэтому по правилу §6 «L2 под FP/час <= 1 при максимальном recall» "
+            f"выбран низ полосы L2 {op['th_l2']:.2f}, а не дефолт §7 0,90; на "
+            f"дефолте recall e2e падает (см. кривую §3). Это открытый риск: "
+            f"живой ТВ-поток может вести себя иначе, чем выдержанный день.")
     open_items.append(
         "Латентность на окно измерена на x86 (C-стенд), не на ESP32-S3: "
         "бюджет §6 (L1 <= 0,5 мс, L2 <= 5 мс) подтверждается только замером "
@@ -2326,6 +2513,9 @@ def main(argv=None):
             "val_l2": len(ws_val), "val_pos": int(np.sum(ws_val.y == 1.0)),
         },
         "quick": args.quick, "seed": args.seed, "verify": verify,
+        "l1_band": band, "band_rows": band_table(curve, band, args.target_fp_per_hour),
+        "threshold_note": threshold_note(band, op, curve,
+                                         args.target_fp_per_hour),
     }
     report_path = os.path.join(out_dir, "report.md")
     with open(report_path, "w", encoding="utf-8") as f:
@@ -2335,6 +2525,7 @@ def main(argv=None):
     # Метрики в машинночитаемом виде — для сводки лиду и сравнения прогонов.
     metrics = {
         "seed": args.seed, "quick": args.quick, "epochs": args.epochs,
+        "l1_band": list(band), "band_rows": ctx["band_rows"],
         "operating_point": op, "val": val_metrics, "holdout": hold_metrics,
         "holdout_stream": hold_stream, "candidates_holdout": cand_hold,
         "holdout_days": sorted(holdout_days),
