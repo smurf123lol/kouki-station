@@ -1065,7 +1065,7 @@ def build_windows(iterator, want_l1, want_l2, batch=128):
     return ws
 
 
-def mine_hard_negatives(model_l1, ws, th_hard=TH_HARD_DEFAULT, neg_cap=None, rng=None):
+def mine_hard_negatives(model_l1, ws, th_hard=TH_HARD_DEFAULT, neg_cap=None, rng=None, isolate_l2=True):
     """Отбирает окна для обучения L2: все позитивы + те негативы, что прошли L1.
 
     Спека §6 п.4: негативы L2 — hard-negatives и смесь. Смысл двух уровней в
@@ -1075,6 +1075,11 @@ def mine_hard_negatives(model_l1, ws, th_hard=TH_HARD_DEFAULT, neg_cap=None, rng
     Поэтому берём: все позитивы, все негативы со скором L1 >= th_hard (это и
     есть поток кандидатов) плюс случайную часть остальных — чтобы L2 не забыл,
     как выглядит «лёгкий» негатив, и не срабатывал на нём после смены порога.
+
+    T128: при isolate_l2=True L2 обучается строго на задаче различения
+    positive vs confuser и только тех негативов, которые реально прошли порог L1
+    (p1 >= th_hard). Фоновая музыка и нерелевантный шум для L2 — лишние данные,
+    размывающие границу между фонемами «гин» и похожими словами.
 
     `th_hard` по умолчанию равен РАБОЧЕМУ порогу L1 (0.35, полоса спеки §6):
     судья обязан учиться ровно на том потоке кандидатов, который его ждёт на
@@ -1087,6 +1092,24 @@ def mine_hard_negatives(model_l1, ws, th_hard=TH_HARD_DEFAULT, neg_cap=None, rng
     y = ws.y
     pos = np.where(y == 1.0)[0]
     neg = np.where(y == 0.0)[0]
+
+    if isolate_l2:
+        confusers = np.array([i for i in neg if ws.groups[i][0] == "confuser"], dtype=np.int64)
+        bg_hard = np.array([i for i in neg if ws.groups[i][0] != "confuser" and p1[i] >= th_hard], dtype=np.int64)
+        if neg_cap:
+            cap_conf = int(neg_cap * 0.7)
+            cap_hard = max(1, neg_cap - cap_conf)
+            if len(confusers) > cap_conf:
+                confusers = rng.choice(confusers, size=cap_conf, replace=False) if rng is not None else confusers[:cap_conf]
+            if len(bg_hard) > cap_hard:
+                bg_hard = rng.choice(bg_hard, size=cap_hard, replace=False) if rng is not None else bg_hard[:cap_hard]
+        keep = np.concatenate([pos, confusers, bg_hard]).astype(np.int64)
+        keep.sort()
+        return keep, {"hard": int(len(bg_hard)), "confusers": int(len(confusers)), "easy": 0,
+                      "pos": int(len(pos)),
+                      "hard_share": float(np.mean(p1[neg] >= th_hard)) if len(neg) else 0.0,
+                      "th_hard": float(th_hard), "isolate_l2": True}
+
     hard = neg[p1[neg] >= th_hard]
     easy = neg[p1[neg] < th_hard]
     if neg_cap and len(hard) > neg_cap:
@@ -1106,7 +1129,7 @@ def mine_hard_negatives(model_l1, ws, th_hard=TH_HARD_DEFAULT, neg_cap=None, rng
     return keep, {"hard": int(len(hard)), "easy": int(len(easy_keep)),
                   "pos": int(len(pos)),
                   "hard_share": float(np.mean(p1[neg] >= th_hard)) if len(neg) else 0.0,
-                  "th_hard": float(th_hard)}
+                  "th_hard": float(th_hard), "isolate_l2": False}
 
 
 def error_repeat_idx(ws, p, labels, th, repeat, only_gate=True):
@@ -2957,6 +2980,10 @@ def parse_args(argv=None):
     p.add_argument("--heldout-bg-dir", default="",
                    help="каталог с отдельным held-out фоном (WAV 16 кГц моно) — "
                         "в обучение не идёт, только в стрим FP/час")
+    p.add_argument("--no-isolate-l2", dest="isolate_l2", action="store_false", default=True,
+                   help="отключить T128-изоляцию L2 (по умолчанию включена)")
+    p.add_argument("--fingerprint-name", default="fingerprint.json",
+                   help="имя файла отпечатка (по умолчанию fingerprint.json)")
     return p.parse_args(argv)
 
 
@@ -3165,13 +3192,13 @@ def main(argv=None):
         raise SystemExit(f"арена L1 больше бюджета: {budget_l1['arena_kb']:.1f} КБ "
                          f"> {L1_ARENA_KB_LIMIT:.1f} КБ")
 
-    print("[5] обучение L2 (на hard-negatives, которые пропускает L1)...")
+    print(f"[5] обучение L2 (на hard-negatives, которые пропускает L1, isolate_l2={args.isolate_l2})...")
     l2_keep, l2_info = mine_hard_negatives(model_l1, ws_train,
                                            th_hard=args.th_hard, neg_cap=neg_cap_l2,
-                                           rng=np_rng)
+                                           rng=np_rng, isolate_l2=args.isolate_l2)
     ws_train_l2 = subsample(ws_train, l2_keep)
     print(f"    L2 train: {len(ws_train_l2)} окон (pos {l2_info['pos']}, "
-          f"hard {l2_info['hard']}, easy {l2_info['easy']}; "
+          f"hard {l2_info['hard']}, confusers {l2_info.get('confusers', 0)}, easy {l2_info['easy']}; "
           f"доля негативов, прошедших L1 ({l2_info['th_hard']:.2f}): "
           f"{l2_info['hard_share'] * 100:.1f}%)")
     if args.err_repeat > 1:
@@ -3610,7 +3637,36 @@ def main(argv=None):
     metrics_path = os.path.join(out_dir, "metrics.json")
     with open(metrics_path, "w", encoding="utf-8") as f:
         json.dump(metrics, f, ensure_ascii=False, indent=2)
-    print(f"[OK] {time.time() - t_start:.0f} с, отчёт {report_path}, метрики {metrics_path}")
+
+    # T128 §0, §2: Снимок отпечатков (PR-кривые, ROC-AUC, FP/час, хэши весов)
+    fp_path = os.path.join(out_dir, args.fingerprint_name)
+    fingerprint = {
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "seed": args.seed,
+        "epochs": args.epochs,
+        "quick": args.quick,
+        "arch_l1": args.arch_l1,
+        "isolate_l2": args.isolate_l2,
+        "weights": {
+            "l1": {"path": info["l1"]["path"], "sha256": sha256_file(info["l1"]["path"]), "params": info["l1"]["n_params_torch"]},
+            "l2": {"path": info["l2"]["path"], "sha256": sha256_file(info["l2"]["path"]), "params": info["l2"]["n_params_torch"]}
+        },
+        "operating_point": op,
+        "band_grid": ctx["band_rows"],
+        "heldout_bg": {
+            "minutes": heldout_bg_minutes,
+            "files": len(heldout_bg_paths),
+            "candidates": op.get("candidates"),
+            "confirmed": op.get("confirmed"),
+            "fp_per_hour": op.get("fp_per_hour")
+        },
+        "c_verify": verify,
+        "quant_gap": quant
+    }
+    with open(fp_path, "w", encoding="utf-8") as f:
+        json.dump(fingerprint, f, ensure_ascii=False, indent=2)
+
+    print(f"[OK] {time.time() - t_start:.0f} с, отчёт {report_path}, метрики {metrics_path}, отпечаток {fp_path}")
 
 
 if __name__ == "__main__":
