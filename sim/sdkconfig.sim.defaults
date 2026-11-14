@@ -4,3 +4,17 @@
 # test_mock_done): иначе на запрос из .scenario прошивка отвечает
 # «Неизвестная команда».
 CONFIG_KOUKI_TEST_CONSOLE_CMDS=y
+
+# Детектор кодового слова на стенде ВКЛЮЧЁН и работает в ДВУХУРОВНЕВОМ режиме
+# (T112 П3). Иначе проверить wake-two-level нечем: в firmware/sdkconfig.defaults
+# KOUKI_WAKE_ENABLED выключен, а KOUKI_WAKE_JUDGE_ENABLED/L1/L2 объявлены
+# `depends on KOUKI_WAKE_ENABLED` — при выключенном детекторе этих символов нет
+# вовсе, и компилируется одноуровневая ветка. Дефолт ПРОШИВКИ при этом не
+# меняется (AGENTS.md п.6): на плате детектор по-прежнему выключен, и это
+# трогает только sim-сборку. Одноуровневый путь покрыт второй сборкой
+# хост-стенда (`tools/test-host.sh`, `-I support/wake/legacy`) и отдельным
+# прогоном `wake.scenario` на одноуровневом образе (см. docs/sim.md).
+CONFIG_KOUKI_WAKE_ENABLED=y
+CONFIG_KOUKI_WAKE_JUDGE_ENABLED=y
+CONFIG_KOUKI_WAKE_L1_THRESHOLD=45
+CONFIG_KOUKI_WAKE_L2_THRESHOLD=90
