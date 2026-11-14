@@ -545,12 +545,27 @@ def rand_int(rng, lo, hi):
 
 
 def place_in_window(x, rng, positive):
-    """Кладёт фрагмент в окно 24000 сэмплов (позитив — целиком, не у края)."""
+    """Кладёт фрагмент в окно 24000 сэмплов (позитив — целиком, не у края).
+
+    Условие строго больше TOTAL_SAMPLES: клип РОВНО 1.5 с (24000 сэмплов — все
+    новые записи с вебаппа) обязан идти в ветку дополнения. Иначе для позитива
+    lo = hi = 2400 и срез x[2400:26400] даёт 21600 сэмплов вместо 24000.
+
+    Для позитивов запас 0.15 с с каждой стороны сохраняется, пока он помещается:
+    после аугментаций (pitch/speed/time-stretch) клип часто выходит чуть длиннее
+    окна, и прежняя формула `hi = max(lo, len - TOTAL - 0.15*SR)` клампилась к
+    `lo`, после чего срез был короче окна (21664 вместо 24000). Теперь при
+    нехватке места запас отбрасывается, но окно всегда набирается целиком.
+    """
     out = np.zeros(TOTAL_SAMPLES, dtype=np.float32)
-    if len(x) >= TOTAL_SAMPLES:
+    if len(x) > TOTAL_SAMPLES:
         if positive:
-            lo = max(0, int(0.15 * SAMPLE_RATE))
-            hi = max(lo, len(x) - TOTAL_SAMPLES - int(0.15 * SAMPLE_RATE))
+            slack = len(x) - TOTAL_SAMPLES
+            margin = int(0.15 * SAMPLE_RATE)
+            if slack >= margin:
+                lo, hi = margin, slack - margin
+            else:
+                lo, hi = 0, slack
             off = rand_int(rng, lo, hi)
             out[:] = x[off:off + TOTAL_SAMPLES]
         else:
