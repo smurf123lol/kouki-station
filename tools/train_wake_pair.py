@@ -736,6 +736,84 @@ ARCH_L1 = {
     "fc1": 24,
 }
 
+# Варианты ёмкости L1 (T112-П6а). Меняется ТОЛЬКО архитектура: пороги,
+# pos_weight, th_hard и разметка те же. Смысл — проверить, лечится ли
+# пропуск шумов ёмкостью, а не порогом: на шумовых файлах L1 уверенно
+# выдаёт 1.00, и подъём порога до 90 % снижает FP/час всего в 2.4 раза.
+ARCH_L1_VARIANTS = {
+    "base": ARCH_L1,
+    # Шире по каналам, та же глубина: 8/16/32 -> 16/32/64.
+    "wide": {
+        "name": "l1",
+        "frames": L1_FRAMES,
+        "mels": L1_MELS,
+        "blocks": [
+            {"kind": "conv", "oc": 16, "k": 3, "s": 2, "p": 1},
+            {"kind": "dwpw", "dw": 16, "k": 3, "s": 2, "p": 1, "pw": 32},
+            {"kind": "dwpw", "dw": 32, "k": 3, "s": 2, "p": 1, "pw": 64},
+        ],
+        "pool_out": 4,
+        "fc1": 24,
+    },
+    # Глубже по блокам, каналы как у base: добавлен четвёртый dwpw (32->48).
+    "deep": {
+        "name": "l1",
+        "frames": L1_FRAMES,
+        "mels": L1_MELS,
+        "blocks": [
+            {"kind": "conv", "oc": 8, "k": 3, "s": 2, "p": 1},
+            {"kind": "dwpw", "dw": 8, "k": 3, "s": 2, "p": 1, "pw": 16},
+            {"kind": "dwpw", "dw": 16, "k": 3, "s": 2, "p": 1, "pw": 32},
+            {"kind": "dwpw", "dw": 32, "k": 3, "s": 2, "p": 1, "pw": 48},
+        ],
+        "pool_out": 4,
+        "fc1": 24,
+    },
+    # И шире, и глубже: wide + четвёртый dwpw (64->64).
+    "wide-deep": {
+        "name": "l1",
+        "frames": L1_FRAMES,
+        "mels": L1_MELS,
+        "blocks": [
+            {"kind": "conv", "oc": 16, "k": 3, "s": 2, "p": 1},
+            {"kind": "dwpw", "dw": 16, "k": 3, "s": 2, "p": 1, "pw": 32},
+            {"kind": "dwpw", "dw": 32, "k": 3, "s": 2, "p": 1, "pw": 64},
+            {"kind": "dwpw", "dw": 64, "k": 3, "s": 2, "p": 1, "pw": 64},
+        ],
+        "pool_out": 4,
+        "fc1": 24,
+    },
+    # Самый широкий из проверяемых: каналы 16/32/64/96.
+    "wide2": {
+        "name": "l1",
+        "frames": L1_FRAMES,
+        "mels": L1_MELS,
+        "blocks": [
+            {"kind": "conv", "oc": 16, "k": 3, "s": 2, "p": 1},
+            {"kind": "dwpw", "dw": 16, "k": 3, "s": 2, "p": 1, "pw": 32},
+            {"kind": "dwpw", "dw": 32, "k": 3, "s": 2, "p": 1, "pw": 64},
+            {"kind": "dwpw", "dw": 64, "k": 3, "s": 2, "p": 1, "pw": 96},
+        ],
+        "pool_out": 4,
+        "fc1": 24,
+    },
+}
+
+# Шумовые файлы held-out фона: на них L1 уверенно выдаёт ~1.00, и именно они
+# дают основную долю ложных подтверждений. Отдельный замер нужен, чтобы
+# оценивать ёмкость по причине, а не по общему FP/час.
+NOISE_PROBE_FILES = ("Sound_22230.wav", "Sound_00290.wav", "Sound_23281.wav")
+# Порог L2 для замера шумового FP/час — фиксированный, чтобы варианты L1
+# сравнивались между собой, а не каждый на своей выбранной точке.
+NOISE_PROBE_TH_L2 = 0.80
+# Бюджеты уровня 1. Число параметров — предел спеки §6 (микро-CNN <= 20 тыс.),
+# он не ослабляется: все варианты --arch-l1 в него укладываются (base 4217,
+# wide 9665, deep 7721, wide-deep 14529, wide2 19745). Арена — ограничение
+# железа: обе арены <= 250 КБ PSRAM, из них L2 занимает 138.75 КБ, значит на
+# L1 остаётся ~94 КБ.
+L1_PARAMS_LIMIT = 20000
+L1_ARENA_KB_LIMIT = 94.0
+
 ARCH_L2 = {
     "name": "l2",
     "frames": NUM_FRAMES,
@@ -1927,6 +2005,73 @@ def pick_threshold_for_recall(scores, y, target):
     return float(np.clip(pos[k], 0.02, 0.98))
 
 
+def arch_budget(arch, model):
+    """Параметры, INT8-веса и арена модели — для сравнения вариантов ёмкости.
+
+    Считается без записи заголовка: `export_layers`/`arena_layout` те же, что
+    использует генератор, поэтому размеры совпадают с прошивкой байт в байт.
+    """
+    layers = export_layers(arch, model)
+    layout = arena_layout(arch, layers)
+    return {
+        "params": int(model.n_params()),
+        "model_len_bytes": int(model_len_bytes(layers)),
+        "arena_floats": int(layout["total"]),
+        "arena_kb": layout["total"] * 4 / 1024.0,
+    }
+
+
+def per_file_events(streams, th_l1, th_l2, need_l2=True):
+    """Подтверждения по каждому файлу фона: где именно врёт детектор.
+
+    Общее FP/час не говорит, держится ли эффект на всех файлах или на одном.
+    Для проверки переноса (выучил ли L1 класс шума, а не два файла) нужна
+    именно эта разбивка: файл, который в обучение не входил, должен тоже
+    замолчать.
+    """
+    rows = []
+    for s_ in streams:
+        ev = stream_events([s_], th_l1, th_l2, need_l2)
+        rows.append({
+            "file": os.path.basename(s_.path),
+            "minutes": s_.seconds / 60.0,
+            "candidates": ev["candidates"],
+            "confirmed": ev["confirmed"],
+            "fp_per_hour": ev["fp_per_hour"],
+            "max_l1": float(np.max(s_.p1)) if len(s_.p1) else 0.0,
+            "max_l2": float(np.max(s_.p2)) if len(s_.p2) else 0.0,
+        })
+    rows.sort(key=lambda r: (-r["confirmed"], -r["max_l1"]))
+    return rows
+
+
+def noise_probe(streams_noise, th1_grid, th_l2):
+    """FP/час на шумовых файлах фона при фиксированном L2.
+
+    Зачем отдельно от общего FP/час: основную долю ложных дают три шумовых
+    файла, где L1 выдаёт ~1.00. Общее число смешивает их с речью и музыкой,
+    поэтому рост ёмкости виден именно здесь. Порог L2 фиксирован, чтобы
+    варианты L1 сравнивались на одной и той же точке судьи.
+    """
+    if not streams_noise:
+        return None
+    rows = []
+    for th1 in th1_grid:
+        ev = stream_events(streams_noise, th1, th_l2, True)
+        rows.append({"th_l1": float(th1), "th_l2": float(th_l2),
+                     "fp_per_hour": ev["fp_per_hour"],
+                     "candidates": ev["candidates"],
+                     "confirmed": ev["confirmed"],
+                     "seconds": ev["seconds"]})
+    return {
+        "files": sorted(os.path.basename(s.path) for s in streams_noise),
+        "minutes": sum(s.seconds for s in streams_noise) / 60.0,
+        "th_l2": float(th_l2),
+        "rows": rows,
+        "fp_per_hour_at_min_th1": rows[0]["fp_per_hour"] if rows else None,
+    }
+
+
 def stream_events_by_duration(streams, th_l1, th_l2, need_l2,
                               long_sec=HELDOUT_BG_SEC):
     """FP/час отдельно на длинных непрерывных записях и на коротких клипах.
@@ -2497,6 +2642,56 @@ def build_report(ctx):
             "«длинные», а короткие клипы — худший случай (смена контента, "
             "джинглы), и их тоже надо уметь не путать со словом.\n")
 
+    # ---- §4.6 архитектура уровня 1 и шумовой замер (T112-П6а) -----------
+    nz = ctx.get("noise_probe")
+    b1 = ctx.get("budget_l1") or {}
+    b2 = ctx.get("budget_l2") or {}
+    add("### 4.6. Ёмкость уровня 1 и шумовой замер\n")
+    add(f"Архитектура L1 в этом прогоне: **`{ctx.get('arch_l1', 'base')}`** — "
+        f"{b1.get('params')} параметров, INT8 {b1.get('model_len_bytes')} байт, "
+        f"арена {b1.get('arena_kb', 0):.1f} КБ (L2: {b2.get('params')} параметров, "
+        f"арена {b2.get('arena_kb', 0):.1f} КБ; бюджет обеих арен — 250 КБ §6).\n")
+    if nz:
+        add(f"Отдельный замер на шумовых файлах фона "
+            f"({', '.join(nz['files'])}, {nz['minutes']:.2f} мин) при фиксированном "
+            f"L2 = {nz['th_l2']:.2f}: на шуме L1 уверенно выдаёт ~1.00, поэтому "
+            f"именно эти файлы дают основную долю ложных, а общий FP/час "
+            f"разбавляет их речью и музыкой.\n")
+        add("| L1 порог | FP/час на шуме | кандидатов | подтверждено |\n"
+            "| --- | --- | --- | --- |")
+        for r in nz["rows"]:
+            add(f"| {r['th_l1'] * 100:.0f} % | {r['fp_per_hour']:.2f} | "
+                f"{r['candidates']} | {r['confirmed']} |")
+        add("")
+        add("**Оговорка.** Замер стоит на "
+            f"{nz['minutes']:.2f} мин трёх файлов: одно подтверждение здесь — "
+            f"{3600.0 / max(nz['minutes'] * 60.0, 1e-9):.0f}/час. То есть таблица "
+            "показывает направление (растёт ёмкость — падает ли FP на шуме), "
+            "а не финальные цифры; для финальных нужен полноценный срез шумов "
+            "хотя бы на десятки минут.\n")
+    else:
+        add("Шумовой замер не посчитан: шумовых файлов нет в held-out фоне.\n")
+
+    rows = ctx.get("bg_file_rows")
+    if rows:
+        hot = [r for r in rows if r["confirmed"] > 0]
+        add(f"### 4.7. Где именно срабатывает детектор на фоне "
+            f"(порог L1 {op['th_l1']:.2f} / L2 {op['th_l2']:.2f})\n")
+        add(f"Файлов с подтверждениями: {len(hot)} из {len(rows)}. Это и есть "
+            f"проверка переноса: если эффект держится на одном-двух файлах, "
+            f"модель их запомнила; если молчат и невиданные — выучен класс.\n")
+        add("| файл | мин | кандидатов | подтверждено | FP/час | max L1 | max L2 |\n"
+            "| --- | --- | --- | --- | --- | --- | --- |")
+        for r in rows:
+            if r["confirmed"] == 0 and r["candidates"] == 0:
+                continue
+            add(f"| `{r['file']}` | {r['minutes']:.2f} | {r['candidates']} | "
+                f"{r['confirmed']} | {r['fp_per_hour']:.1f} | "
+                f"{r['max_l1']:.2f} | {r['max_l2']:.2f} |")
+        add("")
+        add("Файлы без единого кандидата L1 в таблицу не попали — их молчание "
+            "видно по счётчику выше.\n")
+
     add("## 5. Расхождения со спекой (§5, §6.1) — фактическими числами\n")
     add("| что | спека | факт | как решено |\n| --- | --- | --- | --- |")
     add(f"| файлов в станционном архиве | 429 | {st['station_total']} | считаем по факту |")
@@ -2715,6 +2910,17 @@ def parse_args(argv=None):
     p.add_argument("--firmware-main", default="firmware/main",
                    help="каталог прошивки для --export")
     p.add_argument("--epochs", type=int, default=30, help="эпох на модель")
+    p.add_argument("--noise-probe", default=",".join(NOISE_PROBE_FILES),
+                   help="через запятую: имена файлов held-out фона для отдельного "
+                        "замера шумового FP/час (по умолчанию "
+                        + ", ".join(NOISE_PROBE_FILES) + ")")
+    p.add_argument("--arch-l1", choices=tuple(ARCH_L1_VARIANTS.keys()),
+                   default="base",
+                   help="архитектура уровня 1. base — текущая (4217 параметров, "
+                        "17.5 КБ арены); wide/deep/wide-deep/wide2 — варианты "
+                        "ёмкости для проверки, лечится ли пропуск шумов объёмом "
+                        "модели (T112-П6а). Меняется ТОЛЬКО архитектура: "
+                        "пороги, pos_weight, th_hard и разметка те же")
     p.add_argument("--quick", action="store_true",
                    help="короткий прогон (меньше окон и эпох; числа не для отчёта)")
     p.add_argument("--seed", type=int, default=1234)
@@ -2928,10 +3134,12 @@ def main(argv=None):
           f"neg {int(np.sum(ws_train_bal.y_l1 == 0.0))})")
 
     # ---- 4. Обучение -----------------------------------------------------
-    print("[4] обучение L1 (метка: слово И конфузер против негатива)...")
+    arch_l1 = ARCH_L1_VARIANTS[args.arch_l1]
+    print(f"[4] обучение L1 (метка: слово И конфузер против негатива), "
+          f"архитектура {args.arch_l1}...")
     if args.err_repeat > 1:
         model_l1, err_l1 = train_with_error_repeat(
-            ARCH_L1, ws_train_bal, args.th_hard, args.err_repeat,
+            arch_l1, ws_train_bal, args.th_hard, args.err_repeat,
             args.epochs, args.seed, lr=1.5e-3, pos_weight=2.5)
         print(f"    L1 перевзвес: ошибок {err_l1['pass']} из "
               f"{err_l1['gate_neg']} негативов выше гейта, добавлено копий "
@@ -2939,13 +3147,23 @@ def main(argv=None):
               f"{err_l1['train_rows_after']}, доля ошибок "
               f"{err_l1['err_share_before'] * 100:.2f}%->{err_l1['err_share_after'] * 100:.2f}%")
     else:
-        model_l1, hist_l1 = train_model(ARCH_L1, ws_train_bal, args.epochs, args.seed,
+        model_l1, hist_l1 = train_model(arch_l1, ws_train_bal, args.epochs, args.seed,
                                         lr=1.5e-3, pos_weight=2.5)
         err_l1 = {"pass": 0, "copies": 0, "th": args.th_hard, "repeated": 0}
         print("    L1 перевзвес выключен (--err-repeat <= 1)")
-    print(f"    L1 параметров: {model_l1.n_params()}")
-    if model_l1.n_params() > 20000:
-        raise SystemExit(f"L1 больше бюджета: {model_l1.n_params()} > 20000")
+    budget_l1 = arch_budget(arch_l1, model_l1)
+    print(f"    L1 параметров: {budget_l1['params']}, INT8 "
+          f"{budget_l1['model_len_bytes']} байт, арена "
+          f"{budget_l1['arena_kb']:.1f} КБ")
+    # Бюджет арен: L1 + L2 <= 250 КБ PSRAM (спека §6). Раньше стоял жёсткий
+    # предел 20000 параметров — он грубее настоящего ограничения и мешал
+    # проверять варианты ёмкости (T112-П6а), поэтому проверяем то, что
+    # действительно расходуется на железе: арену и размер образа.
+    if budget_l1["params"] > L1_PARAMS_LIMIT:
+        raise SystemExit(f"L1 больше бюджета: {budget_l1['params']} > {L1_PARAMS_LIMIT}")
+    if budget_l1["arena_kb"] > L1_ARENA_KB_LIMIT:
+        raise SystemExit(f"арена L1 больше бюджета: {budget_l1['arena_kb']:.1f} КБ "
+                         f"> {L1_ARENA_KB_LIMIT:.1f} КБ")
 
     print("[5] обучение L2 (на hard-negatives, которые пропускает L1)...")
     l2_keep, l2_info = mine_hard_negatives(model_l1, ws_train,
@@ -2998,6 +3216,18 @@ def main(argv=None):
                                    stride_ms=100 if not args.quick else 200)
         print(f"    held-out фон: {sum(s.seconds for s in streams_bg) / 60:.1f} мин, "
               f"{sum(len(s.p1) for s in streams_bg)} окон")
+
+    # Отдельный замер по шумовым файлам: на них L1 уверенно выдаёт ~1.00, и
+    # именно они дают основную долю ложных. Общий FP/час смешивает шум с
+    # речью и музыкой, поэтому рост ёмкости L1 виден только здесь.
+    probe_names = {x.strip() for x in args.noise_probe.split(",") if x.strip()}
+    noise_src = [it for it in bg_src if os.path.basename(it.path) in probe_names]
+    streams_noise = []
+    if noise_src:
+        streams_noise = build_streams(model_l1, model_l2, noise_src, {"heldout_bg"},
+                                      stride_ms=100 if not args.quick else 200)
+        print(f"    шумовой замер: {len(streams_noise)} файлов, "
+              f"{sum(s.seconds for s in streams_noise) / 60:.2f} мин")
 
     # Полоса порога L1 задана спекой §6 (0,35—0,45, на стр. 130): вне её точку
     # не ищем, даже если там recall выше. Причина не в удобстве: прошивка
@@ -3060,6 +3290,13 @@ def main(argv=None):
                  if streams_bg else None)
     bg_by_dur = (stream_events_by_duration(streams_bg, op["th_l1"], op["th_l2"], True)
                  if streams_bg else None)
+    noise = noise_probe(streams_noise, th1_grid, NOISE_PROBE_TH_L2)
+    bg_files_at_op = (per_file_events(streams_bg, op["th_l1"], op["th_l2"], True)
+                      if streams_bg else None)
+    if noise:
+        print(f"    шумовой замер (L2={NOISE_PROBE_TH_L2:.2f}): " + ", ".join(
+            f"L1 {r['th_l1'] * 100:.0f}% -> {r['fp_per_hour']:.1f}/час "
+            f"({r['confirmed']} подтв)" for r in noise["rows"]))
     if bg_stream is not None:
         print(f"    held-out фон: {bg_stream['seconds'] / 60:.1f} мин, "
               f"кандидатов {bg_stream['candidates']}, подтверждено "
@@ -3080,7 +3317,7 @@ def main(argv=None):
         hdr_dir = os.path.abspath(args.firmware_main)
     else:
         hdr_dir = os.path.join(out_dir, "firmware_main")
-    info = write_headers(ARCH_L1, model_l1, ARCH_L2, model_l2, hdr_dir)
+    info = write_headers(arch_l1, model_l1, ARCH_L2, model_l2, hdr_dir)
     for lvl in ("l1", "l2"):
         print(f"    {lvl}: {info[lvl]['model_len']} байт весов, "
               f"{info[lvl]['params']} параметров, арена {info[lvl]['arena_kb']:.1f} КБ -> "
@@ -3100,7 +3337,7 @@ def main(argv=None):
         x2 = ws_val.X_l2[idx]
         # Сверяем C с моделью, у которой веса уже int8*scale: тогда расхождение —
         # это только арифметика C (float32), а не цена квантования.
-        m_l1_q = dequantized_model(ARCH_L1, model_l1, info["l1"]["layers"])
+        m_l1_q = dequantized_model(arch_l1, model_l1, info["l1"]["layers"])
         m_l2_q = dequantized_model(ARCH_L2, model_l2, info["l2"]["layers"])
         p1t = predict(m_l1_q, x1)
         p2t = predict(m_l2_q, x2)
@@ -3108,7 +3345,7 @@ def main(argv=None):
             "l1": quant_gap(predict(model_l1, x1), p1t),
             "l2": quant_gap(predict(model_l2, x2), p2t),
         }
-        verify["l1"] = verify_c_against_torch(ARCH_L1, info["l1"]["path"], x1, p1t,
+        verify["l1"] = verify_c_against_torch(arch_l1, info["l1"]["path"], x1, p1t,
                                               os.path.join(out_dir, "cverify"), args.verify_tol)
         verify["l2"] = verify_c_against_torch(ARCH_L2, info["l2"]["path"], x2, p2t,
                                               os.path.join(out_dir, "cverify"), args.verify_tol)
@@ -3298,6 +3535,11 @@ def main(argv=None):
         "heldout_bg_stream": bg_stream, "heldout_bg_minutes": heldout_bg_minutes,
         "heldout_bg_files": len(heldout_bg_paths),
         "heldout_bg_by_duration": bg_by_dur,
+        "noise_probe": noise,
+        "bg_file_rows": bg_files_at_op,
+        "arch_l1": args.arch_l1,
+        "budget_l1": budget_l1,
+        "budget_l2": arch_budget(ARCH_L2, model_l2),
         "target_fp_per_hour": args.target_fp_per_hour,
         # Каким стримом выбиралась точка L2 и каково разрешение замера.
         "fp_stream": fp_name,
@@ -3350,6 +3592,11 @@ def main(argv=None):
         "heldout_bg_minutes": heldout_bg_minutes,
         "heldout_bg_files": len(heldout_bg_paths),
         "heldout_bg_by_duration": bg_by_dur,
+        "noise_probe": noise,
+        "bg_file_rows": bg_files_at_op,
+        "arch_l1": args.arch_l1,
+        "budget_l1": budget_l1,
+        "budget_l2": arch_budget(ARCH_L2, model_l2),
         "fp_target": args.target_fp_per_hour,
         "fp_stream": fp_name,
         "fp_stream_alt": alt_name,
