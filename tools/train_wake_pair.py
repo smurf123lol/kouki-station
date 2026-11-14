@@ -116,6 +116,27 @@ INFER_EVERY_STEPS = 10
 # Два подряд идущих хита L1 — кандидат на L2.
 CONSECUTIVE_HITS = 2
 
+# Длинный raw-файл (> 6 с) режется не «одним окном», а скользящими окнами с
+# энергогейтом — как станционные негативы. Для 20-минутного фона одно окно даёт
+# 4 окна на 5992 возможных (0.07 % использования файла), и модель просто не
+# видит, что в этом фоне есть. Порог 6.0 с выбран так, чтобы КОРОТКИЕ записи
+# (все позитивы/конфузеры вебаппа — 4 с) шли прежним путём `place_in_window`.
+LONG_RAW_SEC = 6.0
+LONG_RAW_STRIDE_SEC = 0.5
+LONG_RAW_CAP = 2000
+
+# Фон длиннее 10 мин из raw/negative — не в обучение, а в отдельный held-out
+# стрим: иначе FP/час меряется на данных, которые модель видела (утечка).
+HELDOUT_BG_SEC = 600.0
+
+# Порог hard-negatives для L2 = рабочему порогу L1 (полоса спеки §6 0.35—0.45).
+TH_HARD_DEFAULT = 0.35
+
+# Порог «модель ошиблась», по которому окна повторяются в обучении.
+ERR_TH_L2_DEFAULT = 0.50
+ERR_REPEAT_DEFAULT = 3
+ERR_PROBE_EPOCHS = 4
+
 # Санитарный предел FPR на val-негативах (тишина/гул/хлопки): выше него
 # детектор открывает запись сам по себе, и FP/час на станции — вопрос времени.
 MAX_VAL_FPR = 0.05
@@ -261,7 +282,25 @@ class Item:
 
     @property
     def is_positive(self):
+        """Позитив для размещения в окне/аугментаций (класс positive)."""
         return self.cls == "positive"
+
+    @property
+    def want_l1(self):
+        """Метка L1: «похоже на фонему слова».
+
+        Конфузеры («гим», «дин», «джин») для L1 — такие же кандидаты, как само
+        слово: задача первого уровня — не пропустить похожее, а различать
+        уровни должен второй. Если учить L1 отсекать конфузеры, он теряет
+        recall на настоящих попытках (человек сформулировал: «для l1 confusers
+        это скорее позитивы»).
+        """
+        return 1.0 if self.cls in ("positive", "confuser") else 0.0
+
+    @property
+    def want_l2(self):
+        """Метка L2: слово против конфузера/негатива."""
+        return 1.0 if self.cls == "positive" else 0.0
 
 
 def read_wav_int16(path):
@@ -421,6 +460,13 @@ def build_manifest(data_dir, station_root, db_path, holdout_days, seed):
             it.split = "dropped"
         elif it.source == "station":
             it.split = "holdout" if it.day in holdout_days else "train"
+        elif it.source == "raw" and it.cls == "negative" and it.duration > HELDOUT_BG_SEC:
+            # Длинный фон — НЕ в обучение: он нужен как честный held-out стрим
+            # для FP/час (на 20 мин одно ложное = 3/час, поэтому только так и
+            # можно понять, что FP/час значит). Иначе модель его видела.
+            it.split = "heldout_bg"
+            it.reason = (it.reason + "; " if it.reason else "") + \
+                f"held-out фон > {HELDOUT_BG_SEC / 60:.0f} мин — в обучение не идёт"
         else:
             it.split = "val" if it.base in val_bases else "train"
 
@@ -777,12 +823,20 @@ class WakeNet(nn.Module):
 class WindowSet:
     X_l1: np.ndarray = None
     X_l2: np.ndarray = None
-    y: np.ndarray = None
+    y: np.ndarray = None          # метка L2: positive=1, confuser/negative=0
+    y_l1: np.ndarray = None       # метка L1: positive+confuser=1, negative=0
+    peaks: np.ndarray = None      # максимум |x| окна (энергогейт прошивки)
     groups: list = field(default_factory=list)
     meta: list = field(default_factory=list)
 
     def __len__(self):
         return len(self.y)
+
+    def gate_mask(self):
+        """Окна, которые прошивка вообще инференсит (window_max >= 500)."""
+        if self.peaks is None:
+            return np.ones(len(self), dtype=bool)
+        return np.asarray(self.peaks) >= ENERGY_GATE_PEAK / 32768.0
 
 
 def station_word_windows(pcm, offsets=(-0.45, -0.25, -0.05, 0.15, 0.35), win_sec=0.12):
@@ -809,15 +863,26 @@ def station_word_windows(pcm, offsets=(-0.45, -0.25, -0.05, 0.15, 0.35), win_sec
 
 
 def iter_items(items, split, classes, rng, variants_per_raw, augmenter,
-               station_stride, station_cap, mode="full"):
+               station_stride, station_cap, mode="full",
+               long_raw_cap=LONG_RAW_CAP, heldout_bg=None):
     """Генератор окон (24000 сэмплов) из манифеста.
 
     raw/augmented — по одному окну на файл (raw дополнительно variants_per_raw
     аугментированных копий, т.к. повторная аугментация augmented/ запрещена);
     станционные — скользящие окна с шагом station_stride сэмплов.
+
+    Исключение — ДЛИННЫЙ raw-файл (`duration > LONG_RAW_SEC`, это 20-минутный
+    фон): он идёт скользящими окнами с энергогейтом и капом `long_raw_cap`,
+    как станционный негатив. Иначе 1199.9 с давали 4 окна из 5992 возможных.
+
+    `heldout_bg` — набор путей held-out фона: эти файлы в обучение не попадают
+    ни одним окном (они меряются отдельным стримом для FP/час).
     """
-    chosen = [it for it in items if it.used and it.split == split and it.cls in classes]
+    heldout_bg = heldout_bg or set()
+    chosen = [it for it in items if it.used and it.split == split and it.cls in classes
+              and it.path not in heldout_bg]
     rng.shuffle(chosen)
+    stride_long = max(1, int(SAMPLE_RATE * LONG_RAW_STRIDE_SEC))
     for it in chosen:
         pcm = pcm_to_float(read_wav_int16(it.path))
         if it.source == "station" and it.cls == "positive":
@@ -844,6 +909,22 @@ def iter_items(items, split, classes, rng, variants_per_raw, augmenter,
                 n += 1
                 if station_cap and n >= station_cap:
                     break
+        elif it.source == "raw" and it.duration > LONG_RAW_SEC:
+            # Длинный raw: скользящие окна вместо нарезки «по одному окну на
+            # файл». Энергогейт тот же, что у прошивки: тихие окна она не
+            # инференсит, значит и учить на них нечему. Кап — чтобы один
+            # 20-минутный фон не задавил всю выборку (позитивов в разы меньше).
+            n = 0
+            for start in range(0, max(1, len(pcm) - TOTAL_SAMPLES + 1), stride_long):
+                chunk = pcm[start:start + TOTAL_SAMPLES]
+                if len(chunk) < TOTAL_SAMPLES:
+                    continue
+                if float(np.max(np.abs(chunk))) < ENERGY_GATE_PEAK / 32768.0:
+                    continue
+                yield np.asarray(chunk, dtype=np.float32), it, start
+                n += 1
+                if long_raw_cap and n >= long_raw_cap:
+                    break
         elif it.source == "raw":
             reps = variants_per_raw if it.cls == "positive" else max(1, variants_per_raw // 3)
             yield np.asarray(place_in_window(pcm, rng, it.is_positive)), it, 0
@@ -854,8 +935,14 @@ def iter_items(items, split, classes, rng, variants_per_raw, augmenter,
 
 
 def build_windows(iterator, want_l1, want_l2, batch=128):
-    """Считает признаки пачками; хранит только матрицы, не волны."""
-    X1, X2, y, groups, meta = [], [], [], [], []
+    """Считает признаки пачками; хранит только матрицы, не волны.
+
+    Метки ДВЕ, по одной на уровень (§2 постановки): `y` — для L2 (слово против
+    конфузера/негатива), `y_l1` — для L1 (слово И конфузер против негатива).
+    Раньше обе модели учились на одном `y`, и L1 выучивался отсекать «гим»,
+    хотя его задача — не пропустить похожее.
+    """
+    X1, X2, y, y_l1, peaks, groups, meta = [], [], [], [], [], [], []
     buf, buf_meta = [], []
 
     def flush():
@@ -878,22 +965,29 @@ def build_windows(iterator, want_l1, want_l2, batch=128):
             for it2, off2 in buf_meta:
                 groups.append((it2.cls, it2.source, it2.base, it2.day, it2.split))
                 meta.append((it2.path, off2))
-                y.append(1.0 if it2.is_positive else 0.0)
+                y.append(it2.want_l2)
+                y_l1.append(it2.want_l1)
+            peaks.extend(float(np.max(np.abs(w))) for w in buf)
             flush()
             buf_meta.clear()
     for it2, off2 in buf_meta:
         groups.append((it2.cls, it2.source, it2.base, it2.day, it2.split))
         meta.append((it2.path, off2))
-        y.append(1.0 if it2.is_positive else 0.0)
+        y.append(it2.want_l2)
+        y_l1.append(it2.want_l1)
+    peaks.extend(float(np.max(np.abs(w))) for w in buf)
     flush()
 
-    ws = WindowSet(y=np.array(y, dtype=np.float32), groups=groups, meta=meta)
+    ws = WindowSet(y=np.array(y, dtype=np.float32),
+                   y_l1=np.array(y_l1, dtype=np.float32),
+                   peaks=np.array(peaks, dtype=np.float32),
+                   groups=groups, meta=meta)
     ws.X_l1 = np.concatenate(X1, axis=0) if X1 else None
     ws.X_l2 = np.concatenate(X2, axis=0) if X2 else None
     return ws
 
 
-def mine_hard_negatives(model_l1, ws, th_hard=0.15, neg_cap=None, rng=None):
+def mine_hard_negatives(model_l1, ws, th_hard=TH_HARD_DEFAULT, neg_cap=None, rng=None):
     """Отбирает окна для обучения L2: все позитивы + те негативы, что прошли L1.
 
     Спека §6 п.4: негативы L2 — hard-negatives и смесь. Смысл двух уровней в
@@ -903,6 +997,13 @@ def mine_hard_negatives(model_l1, ws, th_hard=0.15, neg_cap=None, rng=None):
     Поэтому берём: все позитивы, все негативы со скором L1 >= th_hard (это и
     есть поток кандидатов) плюс случайную часть остальных — чтобы L2 не забыл,
     как выглядит «лёгкий» негатив, и не срабатывал на нём после смены порога.
+
+    `th_hard` по умолчанию равен РАБОЧЕМУ порогу L1 (0.35, полоса спеки §6):
+    судья обязан учиться ровно на том потоке кандидатов, который его ждёт на
+    прошивке, а не на более широком (0.15), которого в бою не будет.
+
+    Метки L2 — `ws.y` (positive=1, confuser/negative=0): для судьи конфузер и
+    есть негатив, который надо отклонить. Метка L1 (`ws.y_l1`) тут не годится.
     """
     p1 = predict(model_l1, ws.X_l1)
     y = ws.y
@@ -925,7 +1026,73 @@ def mine_hard_negatives(model_l1, ws, th_hard=0.15, neg_cap=None, rng=None):
     keep = np.concatenate([pos, hard, easy_keep]).astype(np.int64)
     keep.sort()
     return keep, {"hard": int(len(hard)), "easy": int(len(easy_keep)),
-                  "pos": int(len(pos)), "hard_share": float(np.mean(p1[neg] >= th_hard)) if len(neg) else 0.0}
+                  "pos": int(len(pos)),
+                  "hard_share": float(np.mean(p1[neg] >= th_hard)) if len(neg) else 0.0,
+                  "th_hard": float(th_hard)}
+
+
+def error_repeat_idx(ws, p, labels, th, repeat, only_gate=True):
+    """Индексы окон, на которых модель ОШИБАЕТСЯ, повторённые `repeat` раз.
+
+    Ошибка здесь — негатив (`labels == 0`), на котором модель дала скор выше
+    порога: L1 принял тишину/речь за «похоже на слово», L2 пропустил кандидата.
+    Такие окна повторяются в обучении, чтобы модель тратила на них больше
+    ёмкости, а не тонула в 15 тыс. лёгких негативов.
+
+    Почему не `WeightedRandomSampler`: он тянет индексы случайно на каждой эпохе
+    и ломает воспроизводимость (см. `configure_determinism`). `np.repeat` даёт
+    фиксированный набор индексов — два прогона с одним seed совпадают бит-в-бит.
+
+    Только окна, проходящие энергогейт прошивки: тихие окна она не инференсит
+    вообще (`app_wake.cpp:602`), учить на них — значит учить модель на входах,
+    которых на плате не бывает.
+    """
+    labels = np.asarray(labels, dtype=np.float32)
+    gate = ws.gate_mask() if only_gate else np.ones(len(ws), dtype=bool)
+    wrong = (labels == 0.0) & (p >= th) & gate
+    cand = np.where(wrong)[0].astype(np.int64)
+    if repeat <= 1 or len(cand) == 0:
+        info = {"pass": int(len(cand)), "repeated": 0, "copies": 0,
+                "gate_neg": int(np.sum((labels == 0.0) & gate)),
+                "th": float(th)}
+        return np.zeros(0, dtype=np.int64), info
+    extra = np.repeat(cand, repeat - 1)
+    extra.sort()
+    info = {"pass": int(len(cand)), "repeated": int(len(cand)),
+            "copies": int(len(extra)),
+            "gate_neg": int(np.sum((labels == 0.0) & gate)),
+            "th": float(th)}
+    return extra, info
+
+
+def train_with_error_repeat(arch, ws, th_err, repeat, epochs, seed, verbose=True, **kw):
+    """Двухшаговое обучение: пробный прогон → повтор окон-ошибок → финальный.
+
+    Шаг 1: обычное обучение, чтобы увидеть, на чём модель ошибается (на реальных
+    входах своей же выборки, а не на val — повторять val-окна нельзя, это
+    утечка). Шаг 2: те же гиперпараметры, но окна-ошибки взяты `repeat` раз.
+
+    Детерминизм сохраняется: и пробный, и финальный прогоны идут от одного
+    seed, набор повторов — `np.repeat` от фиксированных индексов.
+    """
+    probe, _ = train_model(arch, ws, epochs, seed, verbose=False, **kw)
+    labels = ws.y_l1 if arch["name"] == "l1" else ws.y
+    p = predict(probe, ws.X_l1 if arch["name"] == "l1" else ws.X_l2)
+    extra, info = error_repeat_idx(ws, p, labels, th_err, repeat)
+    if len(extra) == 0:
+        info["train_rows_before"] = len(ws)
+        info["train_rows_after"] = len(ws)
+        return probe, info
+    idx = np.concatenate([np.arange(len(ws), dtype=np.int64), extra])
+    idx.sort()
+    ws_rep = subsample(ws, idx)
+    info["train_rows_before"] = len(ws)
+    info["train_rows_after"] = len(ws_rep)
+    info["err_share_before"] = float(info["pass"] / max(1, len(ws)))
+    wrong_after = (labels[extra] == 0.0) if len(extra) else np.zeros(0)
+    info["err_share_after"] = float((info["pass"] + len(extra)) / max(1, len(ws_rep)))
+    model, hist = train_model(arch, ws_rep, epochs, seed, verbose=verbose, **kw)
+    return model, info
 
 
 def cap_negatives(X, y, groups, cap, rng):
@@ -941,6 +1108,8 @@ def cap_negatives(X, y, groups, cap, rng):
 
 def subsample(ws, idx):
     out = WindowSet(y=ws.y[idx],
+                    y_l1=ws.y_l1[idx] if ws.y_l1 is not None else None,
+                    peaks=ws.peaks[idx] if ws.peaks is not None else None,
                     groups=[ws.groups[i] for i in idx],
                     meta=[ws.meta[i] for i in idx])
     out.X_l1 = ws.X_l1[idx] if ws.X_l1 is not None else None
@@ -976,10 +1145,19 @@ def configure_determinism(seed):
 
 
 def train_model(arch, ws, epochs, seed, lr=1e-3, batch=64, pos_weight=2.0, verbose=True):
+    """Обучает одну модель. Метка берётся по уровню: L1 — `ws.y_l1`, L2 — `ws.y`.
+
+    Разные метки — суть двух уровней (§2 постановки): L1 учится «похоже на
+    фонему» (конфузеры для неё позитив), L2 — «это именно слово».
+    """
     configure_determinism(seed)
     model = WakeNet(arch)
     X = torch.from_numpy(ws.X_l1 if arch["name"] == "l1" else ws.X_l2)
-    y = torch.from_numpy(ws.y).unsqueeze(1)
+    if arch["name"] == "l1":
+        labels = ws.y_l1 if ws.y_l1 is not None else ws.y
+    else:
+        labels = ws.y
+    y = torch.from_numpy(np.asarray(labels, dtype=np.float32)).unsqueeze(1)
     n = len(y)
     perm = torch.randperm(n, generator=torch.Generator().manual_seed(seed))
     X, y = X[perm], y[perm]
@@ -1545,10 +1723,17 @@ def build_streams(model_l1, model_l2, items, splits, stride_ms=100, batch=64,
     По умолчанию позитивы исключены: FP/час считается на непрерывной речи,
     где слова «эй гин» нет. Настоящие попытки слова в выдержанном дне — это
     recall (его меряет `recall_at` на окнах), а не ложные срабатывания.
+
+    Если в `splits` есть `heldout_bg`, туда попадают длинные raw-фоны
+    (`raw/negative`, > HELDOUT_BG_SEC): это отдельный источник, который в
+    обучение не входил, — FP/час на нём честен.
     """
     streams = []
     targets = [it for it in items
-               if it.source == "station" and it.split in splits and it.used
+               if it.split in splits and it.used
+               and (it.source == "station"
+                    or (it.source == "raw" and it.cls == "negative"
+                        and it.duration > HELDOUT_BG_SEC))
                and not (exclude_positives and it.cls == "positive")]
     for it in targets:
         pcm = pcm_to_float(read_wav_int16(it.path))
@@ -1891,6 +2076,7 @@ def build_report(ctx):
         f"({time.strftime('%Y-%m-%d %H:%M:%S')}), "
         f"режим: {'короткий (--quick)' if ctx['quick'] else 'полный'}, "
         f"seed {ctx['seed']}, torch {torch.__version__}, numpy {np.__version__}.\n")
+    add(f"Данные: `{ctx.get('dataset_dir', '—')}`.\n")
     add("Все артефакты — в `_scratch/wake-t112/`; исходники данных "
         "(`/srv/files/wake`, станционный архив, база Kouki) только читались.\n")
 
@@ -2023,6 +2209,125 @@ def build_report(ctx):
         f"{', '.join(ctx['holdout_days'])} "
         f"({ctx['holdout_minutes']:.1f} мин).\n")
 
+    # ---- §4.1—4.5 постановки П5а ---------------------------------------
+    lc = ctx.get("l1_label_counts") or {}
+    lr = ctx.get("long_raw") or {}
+    e1 = ctx.get("err_l1") or {}
+    e2 = ctx.get("err_l2") or {}
+    li = ctx.get("l2_info") or {}
+    bgs = ctx.get("heldout_bg_stream")
+    add("### 4.1. Разметка по уровням — разные выборки, а не одна на двоих\n")
+    add("Смысл двух уровней (формулировка человека): «для l1 confusers это скорее "
+        "позитивы, а для l2 шум и дальняя речь — по большей части лишние данные». "
+        "Поэтому метки РАЗНЫЕ, и модели учатся не на одном `y`, как раньше.\n")
+    add("| уровень | позитив | негатив | правило |\n| --- | --- | --- | --- |")
+    add(f"| L1 (`ws.y_l1`) | {lc.get('pos')} | {lc.get('neg')} | "
+        f"`y=1` для positive И confuser, `y=0` для negative |")
+    add(f"| L2 (`ws.y`) | {lc.get('l2_pos')} | {lc.get('l2_neg')} | "
+        f"`y=1` только positive, `y=0` для confuser и negative |")
+    add("")
+    add(f"Окон, проходящих энергогейт прошивки: позитивов L1 {lc.get('gate_pos')}, "
+        f"негативов L1 {lc.get('gate_neg')} (остальные тихие — их прошивка не "
+        f"инференсит вообще, `app_wake.cpp:602`).\n")
+    add("Метрики классов при этом остались «positive vs rest»: `recall_at` считает "
+        "recall по `ws.y` (L2-метка), а FPR разбит по `class` (negative/confuser) — "
+        "иначе рост recall L1 за счёт конфузеров выглядел бы как улучшение, "
+        "которым он не является.\n")
+
+    add("### 4.2. Скользящие окна для длинных raw-файлов\n")
+    add(f"Файлы длиннее `LONG_RAW_SEC = {lr.get('threshold_sec', LONG_RAW_SEC):.0f} с` "
+        f"идут скользящими окнами с шагом {lr.get('stride_sec', LONG_RAW_STRIDE_SEC):.1f} с "
+        f"и энергогейтом {ENERGY_GATE_PEAK}/32768, с капом "
+        f"`--long-raw-cap {lr.get('cap', '—')}`. Короткие файлы (все позитивы и "
+        f"конфузеры — 4 с) идут ПРЕЖНИМ путём (`place_in_window` + `reps` "
+        f"аугментаций).\n")
+    add("| что | значение |\n| --- | --- |")
+    add(f"| длинных raw-файлов в датасете | {lr.get('files_total')} |")
+    add(f"| из них в train | {lr.get('files_train')} "
+        f"({(lr.get('seconds_train') or 0) / 60:.1f} мин) |")
+    add(f"| окон из них в train | {lr.get('windows_train')} |")
+    add(f"| отсеяно энергогейтом | {lr.get('gated_out_train')} |")
+    add("")
+    add("До правки длинный raw-файл давал 4 окна (`variants_per_raw // 3` для "
+        "негатива) со случайным смещением: 20-минутный фон — 4 окна из 5992 "
+        "возможных при шаге 0.5 с, то есть 0.07 % его содержимого. Теперь длинные "
+        f"файлы идут скользящими окнами ({lr.get('files_train')} файлов в train → "
+        f"{lr.get('windows_train')} окон), а 20-минутный фон целиком вынесен в "
+        f"held-out (см. §4.5) и в обучение не попадает ни одним окном.\n")
+    lrm = ctx.get("long_raw_meta") or []
+    if lrm:
+        add(f"Файлы: {', '.join('`' + n + '`' for n in lrm)}.\n")
+
+    add("### 4.3. Порог hard-negatives = рабочему порогу L1\n")
+    add(f"`mine_hard_negatives` вызывается с `--th-hard {ctx.get('th_hard'):.2f}` "
+        f"(было 0.15). Рабочий порог L1 — 0.35 (полоса спеки §6 0,35—0,45, "
+        f"дефолт прошивки §7 — 45 %): судья обязан учиться ровно на том потоке "
+        f"кандидатов, который его ждёт на плате, а не на более широком (0.15), "
+        f"которого в бою не бывает.\n")
+    add("| что | значение |\n| --- | --- |")
+    add(f"| порог `th_hard` | {li.get('th_hard', ctx.get('th_hard')):.2f} |")
+    add(f"| позитивов L2 в наборе | {li.get('pos')} |")
+    add(f"| hard-негативов (L1 >= порога) | {li.get('hard')} |")
+    add(f"| easy-негативов (L1 < порога) | {li.get('easy')} |")
+    add(f"| доля негативов, прошедших L1 | "
+        f"{(li.get('hard_share') or 0) * 100:.1f} % |")
+    add("")
+
+    add("### 4.4. Вес по ошибкам (детерминированный `np.repeat`)\n")
+    add(f"`--err-repeat {ctx.get('err_repeat')}` (1 или 0 — выключено), "
+        f"`--err-th-l2 {ctx.get('err_th_l2'):.2f}`. Окна, на которых модель "
+        f"ошибается (негатив с скором выше порога), повторяются в обучении; "
+        f"порог пробного прогона L1 совпадает с `--th-hard`. Реализация — "
+        f"`np.repeat` от фиксированных индексов, НЕ `WeightedRandomSampler`: "
+        f"сэмплер тянет индексы случайно каждую эпоху и ломает воспроизводимость.\n")
+    add("| уровень | ошибок выше порога | негативов выше гейта | добавлено копий | "
+        "окон до → после | доля ошибок до → после |\n| --- | --- | --- | --- | --- | --- |")
+    for name, e, th_label in (("L1", e1, ctx.get("th_hard")),
+                              ("L2", e2, ctx.get("err_th_l2"))):
+        before = e.get("train_rows_before", ctx["counts"]["train_l2"])
+        after = e.get("train_rows_after", ctx["counts"]["train_l2"])
+        share_b = e.get("err_share_before")
+        share_a = e.get("err_share_after")
+        add(f"| {name} | {e.get('pass', 0)} | {e.get('gate_neg', '—')} | "
+            f"{e.get('copies', 0)} | {before} → {after} | "
+            f"{'—' if share_b is None else f'{share_b * 100:.2f} %'} → "
+            f"{'—' if share_a is None else f'{share_a * 100:.2f} %'} |")
+    add("")
+    add("Повторяются ТОЛЬКО окна, проходящие энергогейт: тихие окна прошивка не "
+        "инференсит, учить на них — значит учить модель на входах, которых на "
+        "плате не бывает. Поэтому же доля ошибок считается от негативов выше "
+        "гейта, а не от всех.\n")
+
+    add("### 4.5. Held-out фон для честного FP/час\n")
+    add(f"Фон длиннее `HELDOUT_BG_SEC = {HELDOUT_BG_SEC / 60:.0f} мин` из "
+        f"`raw/negative` получает `split=heldout_bg` и в обучение не попадает ни "
+        f"одним окном. Плюс `--heldout-bg-dir` — для отдельного каталога фона.\n")
+    add("| что | значение |\n| --- | --- |")
+    add(f"| файлов held-out фона | {ctx.get('heldout_bg_files')} |")
+    add(f"| длительность | {(ctx.get('heldout_bg_minutes') or 0):.1f} мин |")
+    if bgs is not None:
+        add(f"| подтверждений на нём | {bgs['confirmed']} |")
+        add(f"| кандидатов L1 | {bgs['candidates']} |")
+        add(f"| FP/час | {bgs['fp_per_hour']:.2f} |")
+        bg_hours = max(bgs["seconds"] / 3600.0, 1e-9)
+        add(f"| разрешение (одно ложное =) | {1.0 / bg_hours:.2f}/час |")
+    else:
+        add("| подтверждений на нём | — (фон не найден) |")
+    add("")
+    if bgs is not None:
+        bg_hours = max(bgs["seconds"] / 3600.0, 1e-9)
+        need_h = 1.0 / max(ctx.get("target_fp_per_hour") or 1.0, 1e-9)
+        if bg_hours < need_h:
+            add(f"**Оговорка о разрешении.** {bgs['seconds'] / 60:.1f} мин фона — "
+                f"это ОДНО ложное подтверждение = {1.0 / bg_hours:.1f}/час. Цель "
+                f"§6 «<= 1/час» требует минимум {need_h * 60:.0f} мин (лучше 5–10 ч) "
+                f"непрерывного фона; сейчас {bg_hours:.2f} ч. Число выше — факт, "
+                f"но не доказательство соответствия цели: на таком разрешении "
+                f"«0 ложных» неотличимо от «1 ложное за полтора часа».\n")
+    add("Станционный выдержанный день остаётся отдельной метрикой (см. §2.2): "
+        "это записи по кнопке/слову, а не непрерывный фон, и FP/час по ним "
+        "нельзя выдавать за измерение на ТВ-потоке.\n")
+
     add("## 5. Расхождения со спекой (§5, §6.1) — фактическими числами\n")
     add("| что | спека | факт | как решено |\n| --- | --- | --- | --- |")
     add(f"| файлов в станционном архиве | 429 | {st['station_total']} | считаем по факту |")
@@ -2054,8 +2359,9 @@ def build_report(ctx):
             add(f"| порог L2 на дефолте §7 (90 %) | — | "
                 f"выбран {th2_pct:.0f} %, на 90 % recall e2e "
                 f"{pct(r90['recall_e2e'])}, FP/час {fmt_fp(r90['fp_per_hour'])} | "
-                f"FP/час на выдержанном дне не различает порог L2 (0 при всех), "
-                f"поэтому по правилу §6 «максимальный recall» выбран низ 0,30 |")
+                f"ниже порог — выше recall, но растёт FPR на val: на 90 % "
+                f"`FPR val {pct(r90['val_fpr'])}`, на {th2_pct:.0f} % "
+                f"`FPR val {pct(op['val_fpr'])}`. Решает кривая §3, а не дефолт |")
     add("")
     add("Все расхождения объясняются ростом архива после сборки спеки (13.11.2026 "
         "добавились записи). Фильтр §6.1 применён полностью, но классификация "
@@ -2200,6 +2506,21 @@ def parse_args(argv=None):
     p.add_argument("--verify-tol", type=float, default=2e-3,
                    help="допуск C vs torch по вероятности (одинаковые int8-веса)")
     p.add_argument("--skip-c-verify", action="store_true")
+    p.add_argument("--long-raw-cap", type=int, default=LONG_RAW_CAP,
+                   help="сколько скользящих окон брать с одного длинного raw-файла "
+                        f"(> {LONG_RAW_SEC:.0f} с); 0 — без капа")
+    p.add_argument("--th-hard", type=float, default=TH_HARD_DEFAULT,
+                   help="порог L1, выше которого негативы считаются hard для L2; "
+                        "должен совпадать с рабочим порогом L1 (0.35)")
+    p.add_argument("--err-repeat", type=int, default=ERR_REPEAT_DEFAULT,
+                   help="во сколько раз повторить окна, на которых модель ошибается; "
+                        "1 или 0 — выключено")
+    p.add_argument("--err-th-l2", type=float, default=ERR_TH_L2_DEFAULT,
+                   help="порог L2, выше которого негатив считается ошибкой и "
+                        "повторяется в обучении судьи")
+    p.add_argument("--heldout-bg-dir", default="",
+                   help="каталог с отдельным held-out фоном (WAV 16 кГц моно) — "
+                        "в обучение не идёт, только в стрим FP/час")
     return p.parse_args(argv)
 
 
@@ -2308,52 +2629,117 @@ def main(argv=None):
     station_cap_train = 2000 if args.quick else None
     station_cap_val = 500 if args.quick else None
 
+    # Held-out фон: длинные raw-негативы (> HELDOUT_BG_SEC) уже помечены в
+    # манифесте как split=heldout_bg и поэтому в iter_items не попадают ни в
+    # train, ни в val. Плюс необязательный каталог --heldout-bg-dir.
+    heldout_bg_paths = {it.path for it in items if it.split == "heldout_bg"}
+    extra_bg = []
+    if args.heldout_bg_dir:
+        bg_dir = os.path.abspath(args.heldout_bg_dir)
+        for name in sorted(os.listdir(bg_dir)):
+            if not name.endswith(".wav"):
+                continue
+            path = os.path.join(bg_dir, name)
+            pcm = read_wav_int16(path)
+            extra_bg.append(Item(
+                path=path, cls="negative", base=name[:-4], source="raw",
+                day=os.path.basename(bg_dir),
+                label="held-out фон (--heldout-bg-dir)",
+                duration=len(pcm) / SAMPLE_RATE, sha256="",
+                split="heldout_bg",
+                reason="held-out фон из --heldout-bg-dir — в обучение не идёт"))
+        heldout_bg_paths |= {it.path for it in extra_bg}
+        items.extend(extra_bg)
+        print(f"    held-out фон из --heldout-bg-dir: {len(extra_bg)} файлов, "
+              f"{sum(it.duration for it in extra_bg) / 60:.1f} мин")
+    heldout_bg_minutes = sum(it.duration for it in items
+                             if it.split == "heldout_bg") / 60.0
+    print(f"    held-out фон в датасете: {len(heldout_bg_paths)} файлов, "
+          f"{heldout_bg_minutes:.1f} мин (в обучение не идут)")
+
     train_iter = iter_items(items, "train", ("positive", "negative", "confuser"),
-                            rng, variants, aug, station_stride, station_cap_train)
+                            rng, variants, aug, station_stride, station_cap_train,
+                            long_raw_cap=args.long_raw_cap,
+                            heldout_bg=heldout_bg_paths)
     print("    train...")
     ws_train = build_windows(train_iter, want_l1=True, want_l2=True)
     val_iter = iter_items(items, "val", ("positive", "negative", "confuser"),
-                          rng, 1, aug, station_stride, station_cap_val)
+                          rng, 1, aug, station_stride, station_cap_val,
+                          long_raw_cap=args.long_raw_cap,
+                          heldout_bg=heldout_bg_paths)
     print("    val...")
     ws_val = build_windows(val_iter, want_l1=True, want_l2=True)
     hold_iter = iter_items(items, "holdout", ("positive", "negative", "confuser"),
-                           rng, 1, aug, station_stride, station_cap_val)
+                           rng, 1, aug, station_stride, station_cap_val,
+                           long_raw_cap=args.long_raw_cap,
+                           heldout_bg=heldout_bg_paths)
     print("    holdout...")
     ws_hold = build_windows(hold_iter, want_l1=True, want_l2=True)
 
     n_pos_tr = int(np.sum(ws_train.y == 1.0))
     n_neg_tr = int(np.sum(ws_train.y == 0.0))
-    print(f"    train окон {len(ws_train)} (pos {n_pos_tr}, neg {n_neg_tr})")
+    n_pos_tr_l1 = int(np.sum(ws_train.y_l1 == 1.0))
+    print(f"    train окон {len(ws_train)} (L2 pos {n_pos_tr} / neg {n_neg_tr}; "
+          f"L1 pos {n_pos_tr_l1} / neg {int(np.sum(ws_train.y_l1 == 0.0))})")
     print(f"    val   окон {len(ws_val)} (pos {int(np.sum(ws_val.y == 1.0))})")
     print(f"    holdout окон {len(ws_hold)} (pos {int(np.sum(ws_hold.y == 1.0))})")
     if len(ws_train) == 0 or n_pos_tr == 0:
         raise SystemExit("в train нет позитивов — данные не прочитались")
 
-    # Баланс классов: негативов не больше 3x позитивов (иначе L1 схлопнется в 0).
-    neg_cap = n_pos_tr * (2 if args.quick else 3)
-    keep = cap_negatives(ws_train.X_l1, ws_train.y, ws_train.groups, neg_cap, np_rng)
+    # Баланс классов для L1 — по ЕГО метке (positive+confuser против negative):
+    # конфузеры теперь позитивы L1, поэтому и кап считается от их числа.
+    neg_cap_l1 = n_pos_tr_l1 * (2 if args.quick else 3)
+    keep = cap_negatives(ws_train.X_l1, ws_train.y_l1, ws_train.groups,
+                         neg_cap_l1, np_rng)
     ws_train_bal = subsample(ws_train, keep)
-    print(f"    train сбалансирован: {len(ws_train_bal)} окон "
-          f"(pos {int(np.sum(ws_train_bal.y == 1.0))}, "
-          f"neg {int(np.sum(ws_train_bal.y == 0.0))})")
+    neg_cap_l2 = n_pos_tr * (2 if args.quick else 3)
+    print(f"    train L1 сбалансирован: {len(ws_train_bal)} окон "
+          f"(pos {int(np.sum(ws_train_bal.y_l1 == 1.0))}, "
+          f"neg {int(np.sum(ws_train_bal.y_l1 == 0.0))})")
 
     # ---- 4. Обучение -----------------------------------------------------
-    print("[4] обучение L1...")
-    model_l1, hist_l1 = train_model(ARCH_L1, ws_train_bal, args.epochs, args.seed,
-                                    lr=1.5e-3, pos_weight=2.5)
+    print("[4] обучение L1 (метка: слово И конфузер против негатива)...")
+    if args.err_repeat > 1:
+        model_l1, err_l1 = train_with_error_repeat(
+            ARCH_L1, ws_train_bal, args.th_hard, args.err_repeat,
+            args.epochs, args.seed, lr=1.5e-3, pos_weight=2.5)
+        print(f"    L1 перевзвес: ошибок {err_l1['pass']} из "
+              f"{err_l1['gate_neg']} негативов выше гейта, добавлено копий "
+              f"{err_l1['copies']}, окон {err_l1['train_rows_before']}->"
+              f"{err_l1['train_rows_after']}, доля ошибок "
+              f"{err_l1['err_share_before'] * 100:.2f}%->{err_l1['err_share_after'] * 100:.2f}%")
+    else:
+        model_l1, hist_l1 = train_model(ARCH_L1, ws_train_bal, args.epochs, args.seed,
+                                        lr=1.5e-3, pos_weight=2.5)
+        err_l1 = {"pass": 0, "copies": 0, "th": args.th_hard, "repeated": 0}
+        print("    L1 перевзвес выключен (--err-repeat <= 1)")
     print(f"    L1 параметров: {model_l1.n_params()}")
     if model_l1.n_params() > 20000:
         raise SystemExit(f"L1 больше бюджета: {model_l1.n_params()} > 20000")
 
     print("[5] обучение L2 (на hard-negatives, которые пропускает L1)...")
     l2_keep, l2_info = mine_hard_negatives(model_l1, ws_train,
-                                           th_hard=0.15, neg_cap=neg_cap, rng=np_rng)
+                                           th_hard=args.th_hard, neg_cap=neg_cap_l2,
+                                           rng=np_rng)
     ws_train_l2 = subsample(ws_train, l2_keep)
     print(f"    L2 train: {len(ws_train_l2)} окон (pos {l2_info['pos']}, "
           f"hard {l2_info['hard']}, easy {l2_info['easy']}; "
-          f"доля негативов, прошедших L1: {l2_info['hard_share'] * 100:.1f}%)")
-    model_l2, hist_l2 = train_model(ARCH_L2, ws_train_l2, args.epochs, args.seed + 1,
-                                    lr=1e-3, pos_weight=2.0)
+          f"доля негативов, прошедших L1 ({l2_info['th_hard']:.2f}): "
+          f"{l2_info['hard_share'] * 100:.1f}%)")
+    if args.err_repeat > 1:
+        model_l2, err_l2 = train_with_error_repeat(
+            ARCH_L2, ws_train_l2, args.err_th_l2, args.err_repeat,
+            args.epochs, args.seed + 1, lr=1e-3, pos_weight=2.0)
+        print(f"    L2 перевзвес: ошибок {err_l2['pass']} из "
+              f"{err_l2['gate_neg']} негативов выше гейта, добавлено копий "
+              f"{err_l2['copies']}, окон {err_l2['train_rows_before']}->"
+              f"{err_l2['train_rows_after']}, доля ошибок "
+              f"{err_l2['err_share_before'] * 100:.2f}%->{err_l2['err_share_after'] * 100:.2f}%")
+    else:
+        model_l2, hist_l2 = train_model(ARCH_L2, ws_train_l2, args.epochs, args.seed + 1,
+                                        lr=1e-3, pos_weight=2.0)
+        err_l2 = {"pass": 0, "copies": 0, "th": args.err_th_l2, "repeated": 0}
+        print("    L2 перевзвес выключен (--err-repeat <= 1)")
     print(f"    L2 параметров: {model_l2.n_params()}")
 
     # ---- 6. Пороги -------------------------------------------------------
@@ -2368,6 +2754,20 @@ def main(argv=None):
                                  stride_ms=100 if not args.quick else 200)
     print(f"    стрим: {sum(s.seconds for s in streams_hold) / 60:.1f} мин, "
           f"{sum(len(s.p1) for s in streams_hold)} окон")
+
+    # Отдельный held-out фон (§5 постановки): длинные raw-негативы, которые в
+    # обучение не входили. FP/час на нём честен именно потому, что модель этих
+    # окон не видела; станционный holdout для этого не годится — он тот же
+    # «поток по кнопке», а не непрерывный фон.
+    bg_src = [it for it in items if it.split == "heldout_bg" and it.used]
+    if args.quick:
+        bg_src = bg_src[:1]
+    streams_bg = []
+    if bg_src:
+        streams_bg = build_streams(model_l1, model_l2, bg_src, {"heldout_bg"},
+                                   stride_ms=100 if not args.quick else 200)
+        print(f"    held-out фон: {sum(s.seconds for s in streams_bg) / 60:.1f} мин, "
+              f"{sum(len(s.p1) for s in streams_bg)} окон")
 
     # Полоса порога L1 задана спекой §6 (0,35—0,45, на стр. 130): вне её точку
     # не ищем, даже если там recall выше. Причина не в удобстве: прошивка
@@ -2394,9 +2794,12 @@ def main(argv=None):
     hold_metrics = recall_at(model_l1, model_l2, ws_hold, op["th_l1"], op["th_l2"], True)
     hold_stream = stream_events(streams_hold, op["th_l1"], op["th_l2"], True)
     cand_hold = describe_candidates(streams_hold, op["th_l1"], op["th_l2"])
-    # Латентность: torch на CPU здесь не показатель прошивки, поэтому меряем
-    # C-стенд (ms/окно на этой машине) и отдельно фиксируем, что это не ESP32.
-    latency = {}
+    bg_stream = (stream_events(streams_bg, op["th_l1"], op["th_l2"], True)
+                 if streams_bg else None)
+    if bg_stream is not None:
+        print(f"    held-out фон: {bg_stream['seconds'] / 60:.1f} мин, "
+              f"кандидатов {bg_stream['candidates']}, подтверждено "
+              f"{bg_stream['confirmed']}, FP/час {bg_stream['fp_per_hour']:.2f}")
     print(f"    val e2e recall {val_metrics['all']['e2e_recall']}")
     print(f"    holdout stream FP/час {hold_stream['fp_per_hour']:.2f}")
 
@@ -2415,6 +2818,9 @@ def main(argv=None):
     # ---- 9. Сверка C с torch ---------------------------------------------
     checks = []
     verify = {}
+    # Латентность: torch на CPU здесь не показатель прошивки, поэтому меряем
+    # C-стенд (ms/окно на этой машине) и отдельно фиксируем, что это не ESP32.
+    latency = {}
     if not args.skip_c_verify:
         print("[9] сверка C-инференса с torch...")
         n_verify = 4 if args.quick else 48
@@ -2515,6 +2921,46 @@ def main(argv=None):
         if not args.export else
         "Заголовки выгружены в `firmware/main/`, прошивка их пока не использует — "
         "это П2.")
+    if bg_stream is not None:
+        bg_hours = max(bg_stream["seconds"] / 3600.0, 1e-9)
+        min_hours = 1.0 / max(args.target_fp_per_hour, 1e-9)
+        if bg_hours < min_hours:
+            open_items.append(
+                f"held-out фон {bg_stream['seconds'] / 60:.1f} мин — разрешение "
+                f"FP/час грубое: одно ложное подтверждение = "
+                f"{1.0 / bg_hours:.1f}/час, а цель <= {args.target_fp_per_hour:.1f}/час. "
+                f"Чтобы число что-то значило, нужно >= {min_hours * 60:.0f} мин "
+                f"непрерывного фона (лучше 5–10 ч), сейчас {bg_hours:.2f} ч. "
+                f"Это ограничение данных, а не обучение.")
+    else:
+        open_items.append(
+            "held-out фон не найден: FP/час меряется только по станционному "
+            "выдержанному дню, а он короткий и не непрерывный.")
+
+    # Сколько окон дали длинные raw-файлы (скользящие окна §1): без этого
+    # нельзя показать, что правка вообще что-то изменила.
+    long_raw_paths = {it.path for it in items
+                      if it.source == "raw" and it.duration > LONG_RAW_SEC}
+    long_raw_train_paths = {it.path for it in items
+                            if it.path in long_raw_paths and it.split == "train"}
+    long_raw_idx = [i for i, m in enumerate(ws_train.meta) if m[0] in long_raw_train_paths]
+    long_raw_stats = {
+        "files_total": len(long_raw_paths),
+        "files_train": len(long_raw_train_paths),
+        "seconds_train": sum(it.duration for it in items
+                             if it.path in long_raw_train_paths),
+        "windows_train": len(long_raw_idx),
+        "gated_out_train": int(sum(1 for i in long_raw_idx
+                                   if not ws_train.gate_mask()[i])),
+        "cap": args.long_raw_cap,
+        "stride_sec": LONG_RAW_STRIDE_SEC,
+        "threshold_sec": LONG_RAW_SEC,
+    }
+    print(f"    длинные raw (> {LONG_RAW_SEC:.0f} с): всего {len(long_raw_paths)} файлов, "
+          f"в train {len(long_raw_train_paths)} "
+          f"({long_raw_stats['seconds_train'] / 60:.1f} мин), окон в train "
+          f"{long_raw_stats['windows_train']} (кап {args.long_raw_cap}, "
+          f"отсеяно гейтом {long_raw_stats['gated_out_train']})")
 
     ctx = {
         "stats": stats, "info": info, "op": op, "curve": curve,
@@ -2530,6 +2976,24 @@ def main(argv=None):
         "l1_band": band, "band_rows": band_table(curve, band, args.target_fp_per_hour),
         "threshold_note": threshold_note(band, op, curve,
                                          args.target_fp_per_hour),
+        # §1—§5 постановки П5а: всё, что нужно отчёту, чтобы показать эффект.
+        "long_raw": long_raw_stats,
+        "err_l1": err_l1, "err_l2": err_l2, "l2_info": l2_info,
+        "err_repeat": args.err_repeat, "th_hard": args.th_hard,
+        "err_th_l2": args.err_th_l2,
+        "heldout_bg_stream": bg_stream, "heldout_bg_minutes": heldout_bg_minutes,
+        "heldout_bg_files": len(heldout_bg_paths),
+        "target_fp_per_hour": args.target_fp_per_hour,
+        "l1_label_counts": {
+            "pos": int(np.sum(ws_train.y_l1 == 1.0)),
+            "neg": int(np.sum(ws_train.y_l1 == 0.0)),
+            "l2_pos": int(np.sum(ws_train.y == 1.0)),
+            "l2_neg": int(np.sum(ws_train.y == 0.0)),
+            "gate_pos": int(np.sum((ws_train.y_l1 == 1.0) & ws_train.gate_mask())),
+            "gate_neg": int(np.sum((ws_train.y_l1 == 0.0) & (ws_train.gate_mask()))),
+        },
+        "long_raw_meta": sorted(os.path.basename(p) for p in long_raw_paths),
+        "dataset_dir": os.path.abspath(args.data),
     }
     report_path = os.path.join(out_dir, "report.md")
     with open(report_path, "w", encoding="utf-8") as f:
@@ -2553,6 +3017,16 @@ def main(argv=None):
         "leak": leak,
         "elapsed_sec": time.time() - t_start,
         "split_by_base": True,
+        # §1—§5 постановки П5а — в машинночитаемом виде для сравнения прогонов.
+        "long_raw": long_raw_stats,
+        "err_repeat": args.err_repeat,
+        "err_l1": err_l1, "err_l2": err_l2,
+        "th_hard": args.th_hard, "err_th_l2": args.err_th_l2,
+        "l2_mix": l2_info,
+        "heldout_bg_stream": bg_stream,
+        "heldout_bg_minutes": heldout_bg_minutes,
+        "l1_label_counts": ctx["l1_label_counts"],
+        "data_dir": os.path.abspath(args.data),
     }
     metrics_path = os.path.join(out_dir, "metrics.json")
     with open(metrics_path, "w", encoding="utf-8") as f:
