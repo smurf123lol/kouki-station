@@ -59,7 +59,10 @@ expect:
 + [FSM: IDLE -> RECORDING]
 # После отказа станция стояла в IDLE (до подачи настоящего слова).
 + Текущее:       IDLE
-- read_mic(56): чтение микрофона не удалось
+# Микрофон читается. Без номера строки: ESP_RETURN_ON_ERROR печатает
+# «__FUNCTION__(__LINE__)», номер сдвигается вместе с app_voice.cpp —
+# с номером ожидание умирало молча (см. docs/sim.md, «Грабли»).
+- read_mic(
 - Guru Meditation
 - abort()
 - assert failed

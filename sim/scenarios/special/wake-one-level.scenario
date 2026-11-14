@@ -41,7 +41,10 @@ expect:
 - судья отклонил кандидата
 - wake подтверждён (l1=
 + [FSM: IDLE -> RECORDING]
-- read_mic(56): чтение микрофона не удалось
+# Микрофон читается. Без номера строки: ESP_RETURN_ON_ERROR печатает
+# «__FUNCTION__(__LINE__)», номер сдвигается вместе с app_voice.cpp —
+# с номером ожидание умирало молча (см. docs/sim.md, «Грабли»).
+- read_mic(
 - Guru Meditation
 - abort()
 - assert failed

@@ -54,7 +54,10 @@ expect:
 - FSM: RECORDING -> SENDING
 # Станция осталась в IDLE — и после подачи, и к концу прогона.
 + Текущее:       IDLE
-- read_mic(56): чтение микрофона не удалось
+# Микрофон читается. Форма без номера строки: ESP_RETURN_ON_ERROR печатает
+# «__FUNCTION__(__LINE__)», номер привязан к строке `esp_get_feed_data` и
+# сдвигается при правках выше — с номером ожидание умирало молча (W/не тот номер).
+- read_mic(
 - Guru Meditation
 - abort()
 - assert failed
