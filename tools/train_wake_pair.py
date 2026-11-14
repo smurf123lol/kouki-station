@@ -1204,7 +1204,6 @@ def gen_c_header(arch, layers, layout, name):
     float *buf_a = arena;
     float *buf_b = arena + {up}_BUF_A_FLOATS;
     const float *in = spec_normalized;
-    float *out = buf_a;
 """)
 
     cur_in = "in"

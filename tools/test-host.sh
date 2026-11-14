@@ -378,18 +378,46 @@ WAKE="$SUPPORT/wake"
 # моками: детектор на стенде — настоящая модель microWakeWord, гоняемая по
 # реальным фикстурам sim/fixtures/mic/*.wav. HTTP-клиент ASR-проверки — общий
 # мок http_mock (добавлен только esp_http_client_write для POST-тела).
+# Две сборки одного стенда (T112 П2), как у AudioOut и Http:
+#   * двухуровневый режим (KOUKI_WAKE_JUDGE_ENABLED=y, support/wake/) —
+#     штатная прошивка: L1 по хиту зовёт судью L2;
+#   * одноуровневый (support/wake/legacy/, judge выключен) — поведение 1:1 с
+#     master, проверяется отдельно, чтобы выключенная фича не осталась без
+#     покрытия. Каталог legacy/ идёт ПЕРВЫМ в -I не для порядка ради: esp_log.h
+#     подключает sdkconfig.h кавычечной формой, и побеждает тот, что лежит
+#     рядом с esp_log.h (см. support/wake/legacy/esp_log.h).
+# -DWAKE_TEST_JUDGE — единственный способ сказать тесту, в каком режиме он
+# собран: CONFIG_* до препроцессора test_wake.cpp не доходят (в этом TU нет
+# sdkconfig.h), а молчаливый дефолт скрыл бы рассинхрон флагов.
+# -DKOUKI_TEST_LOG_CAPTURE и log_capture.o — чтобы проверить ПРИЧИНУ отказа
+# судьи («судья отклонил кандидата», fail-closed), а не только отсутствие хита.
 run "wake mock" "$CC" -std=gnu11 -Wall -Wextra -I"$WAKE" -I"$CFG_MOCK" -I"$SUPPORT" \
     -c "$WAKE/wake_mock.c" -o "$OBJ_DIR/wake_mock.o"
 run "wake build" "$CXX" -std=c++17 -Wall -Wextra \
     -I"$WAKE" -I"$HTTP_MOCK" -I"$CFG_MOCK" -I"$SUPPORT" -I"$MAIN" \
+    -DWAKE_TEST_JUDGE=1 -DKOUKI_TEST_LOG_CAPTURE \
     "$TEST/test_wake.cpp" \
     "$MAIN/app_wake.cpp" "$MAIN/app_wake_verify.cpp" \
     "$MAIN/app_config.cpp" "$MAIN/app_http.cpp" \
     "$OBJ_DIR/wake_mock.o" "$OBJ_DIR/http_mock.o" \
     "$OBJ_DIR/nvs_mock.o" "$OBJ_DIR/mbedtls_mock.o" "$OBJ_DIR/config_stubs.o" "$OBJ_DIR/root_pem.o" \
+    "$OBJ_DIR/log_capture.o" \
     -lm \
     -o "$OBJ_DIR/test_wake_bin"
 run "wake run" "$OBJ_DIR/test_wake_bin"
+
+run "wake build one-level" "$CXX" -std=c++17 -Wall -Wextra \
+    -I"$WAKE/legacy" -I"$WAKE" -I"$HTTP_MOCK" -I"$CFG_MOCK" -I"$SUPPORT" -I"$MAIN" \
+    -DWAKE_TEST_JUDGE=0 -DKOUKI_TEST_LOG_CAPTURE \
+    "$TEST/test_wake.cpp" \
+    "$MAIN/app_wake.cpp" "$MAIN/app_wake_verify.cpp" \
+    "$MAIN/app_config.cpp" "$MAIN/app_http.cpp" \
+    "$OBJ_DIR/wake_mock.o" "$OBJ_DIR/http_mock.o" \
+    "$OBJ_DIR/nvs_mock.o" "$OBJ_DIR/mbedtls_mock.o" "$OBJ_DIR/config_stubs.o" "$OBJ_DIR/root_pem.o" \
+    "$OBJ_DIR/log_capture.o" \
+    -lm \
+    -o "$OBJ_DIR/test_wake_one_level_bin"
+run "wake run one-level" "$OBJ_DIR/test_wake_one_level_bin"
 
 echo "=== t121: Setup (kouki::Setup, моки httpd/SoftAP/USB-Serial-JTAG) ==="
 SETUP="$SUPPORT/setup"

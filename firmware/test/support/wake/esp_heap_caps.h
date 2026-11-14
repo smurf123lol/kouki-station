@@ -30,6 +30,16 @@ void *heap_caps_malloc(size_t size, uint32_t caps);
 /** Заказать сбой следующих N вызовов heap_caps_malloc. */
 void wake_mock_fail_heap_caps_malloc(int times);
 
+/**
+ * Заказать сбой ровно после `ok_calls` успешных выделений (T112 П2).
+ *
+ * Нужно, чтобы проверить отказ ИМЕННО арены уровня 1: она четвёртая по счёту
+ * в init(), и «сбой следующих N» до неё не добраться — первые буферы уже
+ * съели бы квоту. Семантика: ближайшие `ok_calls` вызовов обслуживаются как
+ * обычно, следующие `times` — возвращают NULL.
+ */
+void wake_mock_fail_heap_caps_malloc_after(int ok_calls, int times);
+
 /** Сколько всего вызовов heap_caps_malloc было и сколько из них с PSRAM. */
 int wake_mock_heap_caps_calls(void);
 int wake_mock_heap_caps_spiram_calls(void);

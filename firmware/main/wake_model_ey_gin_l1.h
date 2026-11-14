@@ -340,7 +340,6 @@ static inline float wake_l1_infer(const float *spec_normalized, float *arena)
     float *buf_a = arena;
     float *buf_b = arena + WAKE_L1_BUF_A_FLOATS;
     const float *in = spec_normalized;
-    float *out = buf_a;
     /* Блок 0: Conv2D 3x3, выход 37x10x8 + ReLU */
     for (int oc = 0; oc < 8; oc++) {
         for (int oh = 0; oh < 37; oh++) {
