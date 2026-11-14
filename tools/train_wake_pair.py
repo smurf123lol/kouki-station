@@ -1729,9 +1729,15 @@ def build_streams(model_l1, model_l2, items, splits, stride_ms=100, batch=64,
     обучение не входил, — FP/час на нём честен.
     """
     streams = []
+    # heldout_bg — отдельный источник: в него попадает ЛЮБОЙ файл с таким
+    # split (и длинный raw-негатив из датасета, и всё, что дали через
+    # --heldout-bg-dir, независимо от длительности). Иначе из набора
+    # выпадали бы короткие записи (заставки по 20–90 с), и разрешение замера
+    # FP/час оказывалось бы меньше, чем позволяет собранный фон.
     targets = [it for it in items
                if it.split in splits and it.used
-               and (it.source == "station"
+               and (it.split == "heldout_bg"
+                    or it.source == "station"
                     or (it.source == "raw" and it.cls == "negative"
                         and it.duration > HELDOUT_BG_SEC))
                and not (exclude_positives and it.cls == "positive")]
@@ -1921,33 +1927,100 @@ def pick_threshold_for_recall(scores, y, target):
     return float(np.clip(pos[k], 0.02, 0.98))
 
 
-def sweep_thresholds(model_l1, model_l2, ws_dev, streams_holdout, need_l2,
-                     th1_grid, th2_grid, target_fp_per_hour):
-    """Кривые L1 x L2: recall на val + FP/час на выдержанном дне."""
+def stream_events_by_duration(streams, th_l1, th_l2, need_l2,
+                              long_sec=HELDOUT_BG_SEC):
+    """FP/час отдельно на длинных непрерывных записях и на коротких клипах.
+
+    Одно среднее число по held-out фону смешивает два разных режима: длинные
+    непрерывные записи (ТВ, среда — там детектор срабатывает редко) и короткие
+    клипы (заставки, музыка — каждый файл начинается с тишины и резкой атаки,
+    энергетический фильтр их не отсекает, и детектор триггерит в разы чаще).
+    Без этой разбивки «79/час» выглядит как один сплошной поток ложных и не
+    говорит, где именно болит.
+    """
+    if not streams:
+        return None
+    short = [s for s in streams if s.seconds <= long_sec]
+    long_ = [s for s in streams if s.seconds > long_sec]
+    return {
+        "short": stream_events(short, th_l1, th_l2, need_l2) if short else None,
+        "long": stream_events(long_, th_l1, th_l2, need_l2) if long_ else None,
+        "long_sec": float(long_sec),
+        "short_files": len(short),
+        "long_files": len(long_),
+    }
+
+
+def sweep_thresholds(model_l1, model_l2, ws_dev, streams_fp, need_l2,
+                     th1_grid, th2_grid, target_fp_per_hour, streams_fp_alt=None,
+                     fp_stream_name="heldout_bg", fp_stream_alt_name="station_day"):
+    """Кривые L1 x L2: recall на val + FP/час на выбранном стриме.
+
+    `fp_per_hour` в строках считается по `streams_fp` — источнику,
+    которым правило выбирает точку L2 (`--fp-stream`, по умолчанию held-out
+    фон). `streams_fp_alt` — второй стрим (станционный выдержанный день): его
+    числа сохраняются рядом (`fp_per_hour_alt`), но НА ВЫБОР ТОЧКИ НЕ ВЛИЯЮТ.
+    Так отчёт не может одновременно утверждать «цель по FP/час достигнута» по
+    короткому дню и показывать 42/час на честном фоне.
+    """
     y = ws_dev.y
     p1 = predict(model_l1, ws_dev.X_l1)
     p2 = predict(model_l2, ws_dev.X_l2) if need_l2 and len(ws_dev) else None
+
+    def _ev(streams, th1, th2, need):
+        if streams is None:
+            return None
+        return stream_events(streams, th1, th2, need)
+
+    def _evd(streams, th1, th2, need):
+        """То же по длительности: короткие клипы и длинные записи отдельно."""
+        if streams is None:
+            return None
+        return stream_events_by_duration(streams, th1, th2, need)
+
     rows = []
     for th1 in th1_grid:
         hit1 = p1 >= th1
         rec1 = float(np.mean(hit1[y == 1])) if np.any(y == 1) else 0.0
         if not need_l2:
-            ev = stream_events(streams_holdout, th1, 0.0, False)
+            ev = _ev(streams_fp, th1, 0.0, False)
+            eva = _ev(streams_fp_alt, th1, 0.0, False)
             rows.append({"th_l1": float(th1), "th_l2": None, "recall_l1": rec1,
                          "recall_e2e": rec1,
                          "val_fpr": float(np.mean(hit1[y == 0])) if np.any(y == 0) else 0.0,
-                         "fp_per_hour": ev["fp_per_hour"],
-                         "candidates": ev["candidates"], "confirmed": ev["confirmed"]})
+                         "fp_per_hour": ev["fp_per_hour"] if ev else None,
+                         "candidates": ev["candidates"] if ev else None,
+                         "confirmed": ev["confirmed"] if ev else None,
+                         "fp_per_hour_alt": eva["fp_per_hour"] if eva else None,
+                         "candidates_alt": eva["candidates"] if eva else None,
+                         "confirmed_alt": eva["confirmed"] if eva else None,
+                         "fp_stream": fp_stream_name,
+                         "fp_stream_alt": fp_stream_alt_name})
             continue
         for th2 in th2_grid:
             ok = hit1 & (p2 >= th2)
             rec = float(np.mean(ok[y == 1])) if np.any(y == 1) else 0.0
             fpr = float(np.mean(ok[y == 0])) if np.any(y == 0) else 0.0
-            ev = stream_events(streams_holdout, th1, th2, True)
-            rows.append({"th_l1": float(th1), "th_l2": float(th2),
-                         "recall_l1": rec1, "recall_e2e": rec, "val_fpr": fpr,
-                         "fp_per_hour": ev["fp_per_hour"],
-                         "candidates": ev["candidates"], "confirmed": ev["confirmed"]})
+            ev = _ev(streams_fp, th1, th2, True)
+            eva = _ev(streams_fp_alt, th1, th2, True)
+            evd = _evd(streams_fp, th1, th2, True)
+            row = {"th_l1": float(th1), "th_l2": float(th2),
+                   "recall_l1": rec1, "recall_e2e": rec, "val_fpr": fpr,
+                   "fp_per_hour": ev["fp_per_hour"] if ev else None,
+                   "candidates": ev["candidates"] if ev else None,
+                   "confirmed": ev["confirmed"] if ev else None,
+                   "fp_per_hour_alt": eva["fp_per_hour"] if eva else None,
+                   "candidates_alt": eva["candidates"] if eva else None,
+                   "confirmed_alt": eva["confirmed"] if eva else None,
+                   "fp_stream": fp_stream_name,
+                   "fp_stream_alt": fp_stream_alt_name}
+            if evd:
+                for k in ("long", "short"):
+                    part = evd.get(k)
+                    row[f"fp_{k}"] = part["fp_per_hour"] if part else None
+                    row[f"confirmed_{k}"] = part["confirmed"] if part else None
+                    row[f"minutes_{k}"] = (part["seconds"] / 60.0) if part else None
+            rows.append(row)
     return rows
 
 
@@ -1977,7 +2050,9 @@ def pick_operating_point(rows, target_recall_l1, target_recall_e2e, target_fp_pe
     # прогоном quick5). На коротком выдержанном дне FP/час и так грубый (одно
     # подтверждение = 4.3/час), поэтому FP/час — ограничение, а FPR — то, что
     # показывает цену выбранной точки на тишине и конфузерах.
-    fp_ok = [r for r in candidates if r["fp_per_hour"] <= target_fp_per_hour]
+    fp_ok = [r for r in candidates
+             if r["fp_per_hour"] is not None
+             and r["fp_per_hour"] <= target_fp_per_hour]
     rec_ok = [r for r in fp_ok if r["recall_e2e"] >= target_recall_e2e]
     if rec_ok:
         # Обе цели §6 выполнены — максимальный recall, при равенстве ниже FPR.
@@ -1990,8 +2065,9 @@ def pick_operating_point(rows, target_recall_l1, target_recall_e2e, target_fp_pe
     else:
         # FP/час не достигается нигде: честно берём минимальный FP/час, а при
         # равенстве — больший recall. Подгонять recall под цель нельзя.
-        best = min(candidates, key=lambda r: (r["fp_per_hour"],
-                                              -(r["recall_e2e"] or 0.0)))
+        def _fp(r):
+            return float("inf") if r["fp_per_hour"] is None else r["fp_per_hour"]
+        best = min(candidates, key=lambda r: (_fp(r), -(r["recall_e2e"] or 0.0)))
     return _op_dict(best, target_recall_l1, target_recall_e2e,
                     target_fp_per_hour, strict_found=bool(rec_ok and
                                                           (best.get("val_fpr") or 0.0) <= MAX_VAL_FPR))
@@ -1999,18 +2075,29 @@ def pick_operating_point(rows, target_recall_l1, target_recall_e2e, target_fp_pe
 
 def _op_dict(best, target_recall_l1, target_recall_e2e, target_fp_per_hour,
              strict_found, note=""):
-    """Одна запись рабочей точки + флаги достижения целей §6."""
+    """Одна запись рабочей точки + флаги достижения целей §6.
+
+    `fp_per_hour` — по тому стриму, которым правило выбирало точку
+    (`--fp-stream`); `fp_per_hour_station_day` — по станционному выдержанному
+    дню, справочно. Цель §6 проверяется только по первому: станционный день —
+    записи по кнопке, порог L2 он не различает.
+    """
+    fp = best.get("fp_per_hour")
     return {
         "th_l1": float(best["th_l1"]),
         "th_l2": float(best["th_l2"]) if best["th_l2"] is not None else None,
         "recall_l1": best["recall_l1"],
         "recall_e2e": best["recall_e2e"],
-        "fp_per_hour": best["fp_per_hour"],
+        "fp_per_hour": fp,
+        "fp_stream": best.get("fp_stream", "heldout_bg"),
+        "fp_per_hour_station_day": best.get("fp_per_hour_alt"),
+        "candidates_station_day": best.get("candidates_alt"),
+        "confirmed_station_day": best.get("confirmed_alt"),
         "candidates": best["candidates"],
         "confirmed": best["confirmed"],
         "met_recall_l1": best["recall_l1"] >= target_recall_l1,
         "met_recall_e2e": best["recall_e2e"] >= target_recall_e2e,
-        "met_fp": best["fp_per_hour"] <= target_fp_per_hour,
+        "met_fp": (fp is not None) and fp <= target_fp_per_hour,
         "val_fpr": best.get("val_fpr"),
         "met_val_fpr": (best.get("val_fpr") or 0.0) <= MAX_VAL_FPR,
         "strict_point_found": strict_found,
@@ -2045,20 +2132,26 @@ def band_table(curve, band, target_fp_per_hour):
     out = []
     for th1 in sorted(by_th):
         rows = by_th[th1]
-        ok = [r for r in rows if r["fp_per_hour"] <= target_fp_per_hour]
+        ok = [r for r in rows
+              if r["fp_per_hour"] is not None
+              and r["fp_per_hour"] <= target_fp_per_hour]
         if ok:
             best = max(ok, key=lambda r: (r["recall_e2e"], -r["fp_per_hour"]))
             out.append({"th_l1": th1, "th_l2": best["th_l2"],
                         "recall_l1": best["recall_l1"],
                         "recall_e2e": best["recall_e2e"],
                         "fp_per_hour": best["fp_per_hour"],
+                        "fp_per_hour_station_day": best.get("fp_per_hour_alt"),
                         "in_target": True})
         else:
-            best = min(rows, key=lambda r: (r["fp_per_hour"], -r["recall_e2e"]))
+            def _fp(r):
+                return float("inf") if r["fp_per_hour"] is None else r["fp_per_hour"]
+            best = min(rows, key=lambda r: (_fp(r), -(r["recall_e2e"] or 0.0)))
             out.append({"th_l1": th1, "th_l2": best["th_l2"],
                         "recall_l1": best["recall_l1"],
                         "recall_e2e": best["recall_e2e"],
                         "fp_per_hour": best["fp_per_hour"],
+                        "fp_per_hour_station_day": best.get("fp_per_hour_alt"),
                         "in_target": False})
     return out
 
@@ -2097,15 +2190,36 @@ def build_report(ctx):
         "Суммарный бюджет образа (+220 КБ) проверяет П2 на сборке.\n")
 
     add("## 2. Метрики при выбранных порогах\n")
+    fp_name = ctx.get("fp_stream", "heldout_bg")
+    fp_min = ctx.get("fp_minutes") or 0.0
+    fp_res = ctx.get("fp_resolution")
+    fp_label = ("FP/час на непрерывном held-out фоне"
+                if fp_name == "heldout_bg" else
+                "FP/час на станционном выдержанном дне")
     add("| метрика | значение | цель §6 | статус |\n| --- | --- | --- | --- |")
     add(f"| recall L1 | {pct(op['recall_l1'])} | >= 98 % | "
         f"{'да' if op['met_recall_l1'] else 'НЕТ'} |")
     add(f"| recall end-to-end (предварительно) | {pct(op['recall_e2e'])} | >= 95 % | "
         f"{'да' if op['met_recall_e2e'] else 'НЕТ'} |")
-    add(f"| FP/час на выдержанном дне | {fmt_fp(op['fp_per_hour'])} | <= 1 | "
+    add(f"| {fp_label} | {fmt_fp(op['fp_per_hour'])} | <= "
+        f"{ctx.get('target_fp_per_hour', 1.0):.1f} | "
         f"{'да' if op['met_fp'] else 'НЕТ'} |")
+    if op.get("fp_per_hour_station_day") is not None:
+        sd_note = ("точку не различает, НЕ метрика цели"
+                   if fp_name == "heldout_bg" else "источник выбора точки")
+        add(f"| FP/час на станционном выдержанном дне (справочно) | "
+            f"{fmt_fp(op['fp_per_hour_station_day'])} | — | {sd_note} |")
     add(f"| FPR end-to-end на val-негативах (санитарный) | {pct(op.get('val_fpr'))} | "
         f"<= {MAX_VAL_FPR * 100:.0f} % | {'да' if op.get('met_val_fpr') else 'НЕТ'} |")
+    if fp_res is not None:
+        add("")
+        add(f"**Разрешение замера FP/час:** фон {fp_min:.1f} мин ⇒ одно ложное "
+            f"подтверждение = **{fp_res:.2f}/час**. Цель "
+            f"{ctx.get('target_fp_per_hour', 1.0):.1f}/час "
+            + ("проверяема на этих данных (одно ложное уже выводит за цель).\n"
+               if fp_res <= ctx.get("target_fp_per_hour", 1.0) else
+               "на этих данных СТРОГО не проверяема: ноль ложных ещё не "
+               "доказывает соответствие цели.\n"))
     band = ctx["l1_band"]
     th1_pct = op["th_l1"] * 100.0
     th2_pct = None if op["th_l2"] is None else op["th_l2"] * 100.0
@@ -2168,27 +2282,57 @@ def build_report(ctx):
         add(f"\nВсего кандидатов L1: {len(cands)} (в таблице до 25, отсортированы по L2).\n")
 
     add("## 3. Кривые порогов\n")
-    add("Сетка: L1 x L2. recall — на val, FP/час — на выдержанном дне.\n")
-    add("| L1 порог | L2 порог | recall L1 | recall e2e | FPR val | FP/час | "
-        "кандидатов | подтверждено |\n"
-        "| --- | --- | --- | --- | --- | --- | --- | --- |")
+    src_main = ("по непрерывному held-out фону"
+                if ctx.get("fp_stream") == "heldout_bg" else "по станционному дню")
+    src_alt = ("по станционному дню"
+               if ctx.get("fp_stream") == "heldout_bg" else "по held-out фону")
+    add(f"Сетка: L1 x L2. recall — на val. FP/час — двумя колонками: "
+        f"**{src_main}** (по нему выбирается точка, это метрика цели §6) и "
+        f"справочно {src_alt}. Колонки расходятся сильно — именно поэтому "
+        f"выбор точки по короткому дню был ошибкой.\n")
+    add("| L1 порог | L2 порог | recall L1 | recall e2e | FPR val | "
+        "FP/час фон | FP/час длинные | FP/час короткие | подтверждено (фон) | "
+        "FP/час станц. день | подтверждено (день) |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for row in ctx["curve"]:
         th2 = "—" if row["th_l2"] is None else f"{row['th_l2']:.2f}"
         add(f"| {row['th_l1']:.2f} | {th2} | {pct(row['recall_l1'])} | "
             f"{pct(row['recall_e2e'])} | {pct(row.get('val_fpr'))} | "
-            f"{fmt_fp(row['fp_per_hour'])} | "
-            f"{row['candidates']} | {row['confirmed']} |")
+            f"{fmt_fp(row['fp_per_hour'])} | {fmt_fp(row.get('fp_long'))} | "
+            f"{fmt_fp(row.get('fp_short'))} | "
+            f"{row.get('confirmed')} | "
+            f"{fmt_fp(row.get('fp_per_hour_alt'))} | {row.get('confirmed_alt')} |")
     add("")
+    reach = ctx.get("fp_reach")
+    if reach:
+        add(f"Достижимость цели {reach['target']:.1f}/час на "
+            f"{'фоне' if reach['fp_stream'] == 'heldout_bg' else 'дне'} "
+            f"({reach['minutes']:.1f} мин, разрешение {reach['resolution']:.2f}/час): ")
+        if reach["reachable"]:
+            add(f"**достижима**, точек в цели {reach['reachable_points']}, "
+                f"минимальный порог L2 в цели {reach['reachable_min_th_l2']:.2f}.\n")
+        else:
+            add(f"**недостижима ни в одной точке сетки.** Минимум — "
+                f"{fmt_fp(reach['min_fp'])}/час при L1 {reach['min_fp_th_l1']:.2f} "
+                f"/ L2 {reach['min_fp_th_l2']:.2f}, подтверждений "
+                f"{reach['min_fp_confirmed']}, recall e2e там "
+                f"{pct(reach['min_fp_recall_e2e'])}. Поднимать L2 дальше — значит "
+                f"резать recall, не решая задачу: порог не устраняет причину, "
+                f"а маскирует её ценой живых срабатываний.\n")
 
     add("### 3.1. Точки полосы L1 по отдельности\n")
     add("Для каждой точки полосы — лучшая строка при FP/час в цели (иначе — "
-        "минимальный FP/час). Видно цену сужения полосы.\n")
-    add("| L1, % | L1, доля | L2, доля | recall L1 | recall e2e | FP/час | FP/час в цели |\n"
-        "| --- | --- | --- | --- | --- | --- | --- |")
+        "минимальный FP/час). Видно цену сужения полосы. FP/час — по тому же "
+        "стриму, что и в §3 (метрика цели).\n")
+    add("| L1, % | L1, доля | L2, доля | recall L1 | recall e2e | FP/час | "
+        "FP/час станц. день | FP/час в цели |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- |")
     for row in ctx["band_rows"]:
         add(f"| {row['th_l1'] * 100:.0f} | {row['th_l1']:.2f} | {row['th_l2']:.2f} | "
             f"{pct(row['recall_l1'])} | {pct(row['recall_e2e'])} | "
-            f"{fmt_fp(row['fp_per_hour'])} | {'да' if row['in_target'] else 'нет'} |")
+            f"{fmt_fp(row['fp_per_hour'])} | "
+            f"{fmt_fp(row.get('fp_per_hour_station_day'))} | "
+            f"{'да' if row['in_target'] else 'нет'} |")
     add("")
 
     add("## 4. Состав датасета\n")
@@ -2327,6 +2471,31 @@ def build_report(ctx):
     add("Станционный выдержанный день остаётся отдельной метрикой (см. §2.2): "
         "это записи по кнопке/слову, а не непрерывный фон, и FP/час по ним "
         "нельзя выдавать за измерение на ТВ-потоке.\n")
+    bgd = ctx.get("heldout_bg_by_duration")
+    if bgd:
+        add("#### 4.5.1. FP/час по длительности записи — это два разных режима\n")
+        add(f"Фон неоднороден: длинные непрерывные записи (ТВ, среда, "
+            f">{bgd['long_sec'] / 60:.0f} мин, {bgd['long_files']} файлов) и "
+            f"короткие клипы (заставки, музыка, джинглы, {bgd['short_files']} "
+            f"файлов). Среднее по всем смешивает их, а ведут себя они по-разному: "
+            f"короткий клип начинается с тишины и резкой атаки, энергетический "
+            f"фильтр прошивки такую атаку пропускает, и детектор триггерит чаще.\n")
+        add("| класс записи | минут | кандидатов L1 | подтверждено | FP/час | "
+            "доля подтверждений |\n| --- | --- | --- | --- | --- | --- |")
+        total_conf = max(bgs["confirmed"], 1) if bgs else 1
+        for key, name in (("long", f"длинные (>{bgd['long_sec'] / 60:.0f} мин)"),
+                          ("short", "короткие клипы")):
+            ev = bgd.get(key)
+            if not ev:
+                continue
+            add(f"| {name} | {ev['seconds'] / 60:.1f} | {ev['candidates']} | "
+                f"{ev['confirmed']} | {ev['fp_per_hour']:.2f} | "
+                f"{ev['confirmed'] / total_conf * 100:.1f} % |")
+        add("")
+        add("Поэтому «FP/час на фоне» в §2/§3 — это среднее по этим двум режимам; "
+            "для честного сравнения с непрерывным ТВ-потоком смотреть строку "
+            "«длинные», а короткие клипы — худший случай (смена контента, "
+            "джинглы), и их тоже надо уметь не путать со словом.\n")
 
     add("## 5. Расхождения со спекой (§5, §6.1) — фактическими числами\n")
     add("| что | спека | факт | как решено |\n| --- | --- | --- | --- |")
@@ -2387,6 +2556,60 @@ def build_report(ctx):
         "`_scratch/wake-t112/determinism.md`.\n")
 
     add("## 8. Что осталось открытым\n")
+    # Прямой вывод по главному вопросу пакета: достижима ли цель FP/час и
+    # какой ценой выбрана точка. Без этого §2 и §8 противоречили друг другу.
+    reach = ctx.get("fp_reach")
+    if reach:
+        where = ("непрерывному held-out фону" if reach["fp_stream"] == "heldout_bg"
+                 else "станционному выдержанному дню")
+        head = (f"**Вывод по FP/час (главное).** Точка L2 выбиралась по {where} "
+                f"({reach['minutes']:.1f} мин, разрешение замера "
+                f"{reach['resolution']:.2f}/час — столько даёт одно ложное "
+                f"подтверждение). Цель §6 «<= {reach['target']:.1f}/час» на этих "
+                f"данных ")
+        if reach["reachable"]:
+            add(head + f"**достижима**: минимальный порог в цели L2="
+                f"{reach['reachable_min_th_l2']:.2f}.\n")
+        else:
+            add(head + f"**НЕ достижима ни в одной точке сетки**: минимум "
+                f"{fmt_fp(reach['min_fp'])}/час при L1 "
+                f"{reach['min_fp_th_l1']:.2f} / L2 {reach['min_fp_th_l2']:.2f}.\n")
+            add("Порог L2 при этом остаётся грубым регулятором: он снижает FP/час "
+                "лишь вместе с recall, то есть причина ложных срабатываний — не "
+                "порог, а модель/данные. Поднимать L2 до 0,98 и объявлять цель "
+                "взятой было бы подгонкой.\n")
+            add(f"**Проблема не в разрешении.** Разрешение {reach['resolution']:.2f}/час "
+                f"уже позволяет увидеть {fmt_fp(reach['min_fp'])}/час — это в "
+                f"{reach['min_fp'] / max(reach['target'], 1e-9):.0f} раз выше цели. "
+                f"Длины фона достаточно, чтобы утверждать: на этом наборе и этой "
+                f"модели цель ≤ {reach['target']:.1f}/час недостижима ни при каком "
+                f"пороге L2 из проверенной сетки. Чтобы выбирать порог по цели, "
+                f"нужен не более длинный фон, а модель другого качества — "
+                f"это отдельный вывод для человека, а не подгонка порога.\n")
+        add(f"Выбранная точка: recall e2e {pct(op['recall_e2e'])} — "
+            f"**предварительный** результат (живых «эй гин» {st['station_gin']} "
+            f"записей, нужно >= 60). Станционный выдержанный день "
+            f"({ctx['holdout_minutes']:.1f} мин) порог L2 не различает "
+            f"(FP/час 0 при L2 от 0,80 до 0,98) и метрикой цели служить не может — "
+            f"его числа оставлены в §2/§3 справочно.\n")
+        if reach["min_fp_recall_e2e"] is not None:
+            add(f"Цена альтернативы: если всё же жать FP/час до минимума "
+                f"({fmt_fp(reach['min_fp'])}/час), recall e2e падает до "
+                f"{pct(reach['min_fp_recall_e2e'])} — то есть цель по FP/час "
+                f"покупается живыми срабатываниями, а не решается.\n")
+    bgd = ctx.get("heldout_bg_by_duration")
+    if bgd and bgd.get("long") and bgd.get("short"):
+        lg, sh = bgd["long"], bgd["short"]
+        add(f"**Фон неоднороден.** На длинных непрерывных записях "
+            f"({lg['seconds'] / 60:.1f} мин) — {fmt_fp(lg['fp_per_hour'])}/час "
+            f"({lg['confirmed']} подтверждений), на коротких клипах "
+            f"({sh['seconds'] / 60:.1f} мин: заставки, музыка, джинглы) — "
+            f"{fmt_fp(sh['fp_per_hour'])}/час ({sh['confirmed']} подтверждений, "
+            f"{sh['confirmed'] / max(lg['confirmed'] + sh['confirmed'], 1) * 100:.0f} % "
+            f"всех ложных). Число «{fmt_fp(op['fp_per_hour'])}/час» "
+            f"из §2 — среднее по этим двум режимам; для сравнения с непрерывным "
+            f"ТВ-потоком смотреть строку «длинные», короткие клипы — худший "
+            f"случай, где решает не порог, а модель (подробно §4.5.1).\n")
     for line in ctx["open_items"]:
         add(f"- {line}")
     add("")
@@ -2503,6 +2726,13 @@ def parse_args(argv=None):
     p.add_argument("--target-recall-l1", type=float, default=0.98)
     p.add_argument("--target-recall-e2e", type=float, default=0.95)
     p.add_argument("--target-fp-per-hour", type=float, default=1.0)
+    p.add_argument("--fp-stream", choices=("heldout_bg", "station_day"),
+                   default="heldout_bg",
+                   help="по какому стриму выбирать точку L2 под цель FP/час. "
+                        "heldout_bg (по умолчанию) — непрерывный held-out фон, "
+                        "ровно та метрика, которую требует §6; station_day — "
+                        "выдержанный станционный день (записи по кнопке, порог "
+                        "L2 почти не различает — только для сравнения)")
     p.add_argument("--verify-tol", type=float, default=2e-3,
                    help="допуск C vs torch по вероятности (одинаковые int8-веса)")
     p.add_argument("--skip-c-verify", action="store_true")
@@ -2781,12 +3011,44 @@ def main(argv=None):
         th2_grid = [0.50, 0.80, 0.90]
     print(f"    полоса L1: {band[0] * 100:.0f}—{band[1] * 100:.0f} %, "
           f"сетка {[round(t * 100) for t in th1_grid]} %")
-    curve = sweep_thresholds(model_l1, model_l2, ws_val, streams_hold, True,
-                             th1_grid, th2_grid, args.target_fp_per_hour)
+
+    # Каким стримом выбирается точка L2. По спеке §6 цель — FP/час на
+    # НЕПРЕРЫВНОМ фоне, то есть held-out фон, а не станционный день (тот —
+    # записи по кнопке, 14 мин, и порог L2 он не различает). Если фон не
+    # собран, а правило просит его — не подменяем молча коротким днём.
+    if args.fp_stream == "heldout_bg":
+        if not streams_bg:
+            raise SystemExit(
+                "FP/час надо мерить по held-out фону (--fp-stream heldout_bg), "
+                "но фона нет: задайте --heldout-bg-dir или положите длинный "
+                "raw-негатив (> 10 мин) в датасет. Считать цель §6 по 14-мин "
+                "станционному дню нельзя — он порог L2 не различает. "
+                "Если это осознанное сравнение, укажите --fp-stream station_day.")
+        fp_streams, fp_name = streams_bg, "heldout_bg"
+        alt_streams, alt_name = streams_hold, "station_day"
+    else:
+        fp_streams, fp_name = streams_hold, "station_day"
+        alt_streams, alt_name = (streams_bg or None), "heldout_bg"
+    print(f"    FP/час для выбора точки: {fp_name} "
+          f"({sum(s.seconds for s in fp_streams) / 60:.1f} мин)")
+    curve = sweep_thresholds(model_l1, model_l2, ws_val, fp_streams, True,
+                             th1_grid, th2_grid, args.target_fp_per_hour,
+                             streams_fp_alt=alt_streams,
+                             fp_stream_name=fp_name, fp_stream_alt_name=alt_name)
     op = pick_operating_point(curve, args.target_recall_l1,
                               args.target_recall_e2e, args.target_fp_per_hour)
+    # Разрешение замера: на таком фоне одно ложное подтверждение = resolution.
+    fp_seconds = sum(s.seconds for s in fp_streams)
+    fp_minutes = fp_seconds / 60.0
+    fp_hours = max(fp_seconds / 3600.0, 1e-9)
+    fp_resolution = 1.0 / fp_hours
     print(f"    точка: L1>={op['th_l1']:.2f} L2>={op['th_l2']:.2f} "
-          f"recall e2e {op['recall_e2e'] * 100:.1f}% FP/час {op['fp_per_hour']:.2f}")
+          f"recall e2e {op['recall_e2e'] * 100:.1f}% "
+          f"FP/час {fmt_fp(op['fp_per_hour'])} ({fp_name}, "
+          f"{fp_minutes:.1f} мин, разрешение {fp_resolution:.2f}/час)")
+    if op.get("fp_per_hour_station_day") is not None:
+        print(f"    станционный день (справочно): FP/час "
+              f"{fmt_fp(op['fp_per_hour_station_day'])}")
 
     # ---- 7. Метрики в выбранной точке ------------------------------------
     print("[7] метрики...")
@@ -2796,10 +3058,19 @@ def main(argv=None):
     cand_hold = describe_candidates(streams_hold, op["th_l1"], op["th_l2"])
     bg_stream = (stream_events(streams_bg, op["th_l1"], op["th_l2"], True)
                  if streams_bg else None)
+    bg_by_dur = (stream_events_by_duration(streams_bg, op["th_l1"], op["th_l2"], True)
+                 if streams_bg else None)
     if bg_stream is not None:
         print(f"    held-out фон: {bg_stream['seconds'] / 60:.1f} мин, "
               f"кандидатов {bg_stream['candidates']}, подтверждено "
               f"{bg_stream['confirmed']}, FP/час {bg_stream['fp_per_hour']:.2f}")
+    if bg_by_dur:
+        for k, name in (("long", "длинные (>10 мин)"), ("short", "короткие клипы")):
+            ev = bg_by_dur.get(k)
+            if ev:
+                print(f"      {name}: {ev['seconds'] / 60:.1f} мин, кандидатов "
+                      f"{ev['candidates']}, подтверждено {ev['confirmed']}, "
+                      f"FP/час {ev['fp_per_hour']:.2f}")
     print(f"    val e2e recall {val_metrics['all']['e2e_recall']}")
     print(f"    holdout stream FP/час {hold_stream['fp_per_hour']:.2f}")
 
@@ -2874,16 +3145,55 @@ def main(argv=None):
 
     # ---- 10. Отчёт -------------------------------------------------------
     open_items = []
+    # Достижима ли цель FP/час хоть где-то и при каком L2: без этого «минимальный
+    # FP/час» читается как «цель почти взята», хотя до неё может быть 40×.
+    fp_candidates = [r for r in curve if r["fp_per_hour"] is not None]
+    fp_reach = None
+    if fp_candidates:
+        best_fp_row = min(fp_candidates,
+                          key=lambda r: (r["fp_per_hour"], -(r["recall_e2e"] or 0.0)))
+        ok_fp = [r for r in fp_candidates
+                 if r["fp_per_hour"] <= args.target_fp_per_hour]
+        fp_reach = {
+            "fp_stream": fp_name,
+            "minutes": fp_minutes,
+            "resolution": fp_resolution,
+            "min_fp": best_fp_row["fp_per_hour"],
+            "min_fp_th_l1": best_fp_row["th_l1"],
+            "min_fp_th_l2": best_fp_row["th_l2"],
+            "min_fp_recall_e2e": best_fp_row["recall_e2e"],
+            "min_fp_confirmed": best_fp_row["confirmed"],
+            "target": args.target_fp_per_hour,
+            "reachable": bool(ok_fp),
+            "reachable_points": len(ok_fp),
+            "reachable_min_th_l2": (min(r["th_l2"] for r in ok_fp
+                                        if r["th_l2"] is not None)
+                                    if ok_fp else None),
+        }
     if not op["met_recall_e2e"]:
         open_items.append(
             f"recall end-to-end {pct(op['recall_e2e'])} < цели 95 % — на живых "
             f"позитивах станции всего {stats['station_gin']} записей, "
             f"метрика предварительная; после набора >= 60 живых нужен пересчёт.")
     if not op["met_fp"]:
+        reach = ""
+        if fp_reach and not fp_reach["reachable"]:
+            reach = (f" Цель недостижима НИ В ОДНОЙ точке сетки: минимум "
+                     f"{fmt_fp(fp_reach['min_fp'])}/час при L1 "
+                     f"{fp_reach['min_fp_th_l1']:.2f} / L2 "
+                     f"{fp_reach['min_fp_th_l2']:.2f} (recall e2e "
+                     f"{pct(fp_reach['min_fp_recall_e2e'])}).")
+        elif fp_reach:
+            reach = (f" Цель достижима начиная с L2 "
+                     f"{fp_reach['reachable_min_th_l2']:.2f}.")
         open_items.append(
-            f"FP/час {fmt_fp(op['fp_per_hour'])} > цели 1 — на выдержанном дне; "
-            f"либо мало негативов такого типа в обучении, либо порог L2 стоит поднять "
-            f"(см. кривую §3).")
+            f"FP/час {fmt_fp(op['fp_per_hour'])} > цели "
+            f"{args.target_fp_per_hour:.1f} — измерено на "
+            f"{'непрерывном held-out фоне' if fp_name == 'heldout_bg' else 'станционном дне'}"
+            f" ({fp_minutes:.1f} мин, разрешение {fp_resolution:.2f}/час).{reach} "
+            f"Порог L2 причину не устраняет (он снижает FP/час только вместе с "
+            f"recall, §3), разрешение замера достаточно — значит дело в "
+            f"модели/данных, а не в длине фона и не в пороге.")
     if not op["met_recall_l1"]:
         open_items.append(
             f"recall L1 {pct(op['recall_l1'])} < цели 98 % — упёрлись в ёмкость "
@@ -2901,16 +3211,16 @@ def main(argv=None):
             f"точка вне полосы §6 (L1 {op['th_l1']:.2f}) давала recall e2e "
             f"{pct(op['recall_e2e'])} — полоса сужает выбор сознательно, "
             f"это цена согласованности с дефолтом прошивки 45 %.")
-    if (op["th_l2"] is not None and op["th_l2"] < 0.85
-            and op["met_fp"]):
+    if fp_name == "heldout_bg" and fp_reach is not None:
         open_items.append(
-            f"FP/час на выдержанном дне ({fmt_fp(op['fp_per_hour'])}) не различает "
-            f"порог L2: при L2 0,30…0,98 он остаётся 0 — день короткий "
-            f"({holdout_minutes:.1f} мин) и в нём мало «похожих» звуков. "
-            f"Поэтому по правилу §6 «L2 под FP/час <= 1 при максимальном recall» "
-            f"выбран низ полосы L2 {op['th_l2']:.2f}, а не дефолт §7 0,90; на "
-            f"дефолте recall e2e падает (см. кривую §3). Это открытый риск: "
-            f"живой ТВ-поток может вести себя иначе, чем выдержанный день.")
+            f"Точка L2 выбиралась по непрерывному held-out фону "
+            f"({fp_minutes:.1f} мин), а не по станционному выдержанному дню: "
+            f"день — записи по кнопке ({holdout_minutes:.1f} мин), он порог L2 "
+            f"почти не различает (FP/час 0 при L2 от 0,80 до 0,98), и выбирать "
+            f"по нему — значит мерить цель §6 шумом короткого дня. Станционные "
+            f"числа остаются в таблице справочно. Обратная сторона: фон собран "
+            f"из чужих записей (ТВ/музыка/заставки), а не с микрофона станции, "
+            f"и разрешение замера {fp_resolution:.2f}/час — на одно ложное.")
     open_items.append(
         "Латентность на окно измерена на x86 (C-стенд), не на ESP32-S3: "
         "бюджет §6 (L1 <= 0,5 мс, L2 <= 5 мс) подтверждается только замером "
@@ -2939,8 +3249,12 @@ def main(argv=None):
 
     # Сколько окон дали длинные raw-файлы (скользящие окна §1): без этого
     # нельзя показать, что правка вообще что-то изменила.
+    # Только файлы датасета: held-out фон из --heldout-bg-dir тоже длинный и
+    # тоже source=raw, но в обучении его нет по определению — в статистику
+    # скользящих окон он попадать не должен.
     long_raw_paths = {it.path for it in items
-                      if it.source == "raw" and it.duration > LONG_RAW_SEC}
+                      if it.source == "raw" and it.duration > LONG_RAW_SEC
+                      and it.split != "heldout_bg"}
     long_raw_train_paths = {it.path for it in items
                             if it.path in long_raw_paths and it.split == "train"}
     long_raw_idx = [i for i, m in enumerate(ws_train.meta) if m[0] in long_raw_train_paths]
@@ -2983,7 +3297,16 @@ def main(argv=None):
         "err_th_l2": args.err_th_l2,
         "heldout_bg_stream": bg_stream, "heldout_bg_minutes": heldout_bg_minutes,
         "heldout_bg_files": len(heldout_bg_paths),
+        "heldout_bg_by_duration": bg_by_dur,
         "target_fp_per_hour": args.target_fp_per_hour,
+        # Каким стримом выбиралась точка L2 и каково разрешение замера.
+        "fp_stream": fp_name,
+        "fp_stream_alt": alt_name,
+        "fp_minutes": fp_minutes,
+        "fp_seconds": fp_seconds,
+        "fp_resolution": fp_resolution,
+        "fp_reach": fp_reach,
+        "bg_seconds": (bg_stream["seconds"] if bg_stream else 0.0),
         "l1_label_counts": {
             "pos": int(np.sum(ws_train.y_l1 == 1.0)),
             "neg": int(np.sum(ws_train.y_l1 == 0.0)),
@@ -3025,6 +3348,15 @@ def main(argv=None):
         "l2_mix": l2_info,
         "heldout_bg_stream": bg_stream,
         "heldout_bg_minutes": heldout_bg_minutes,
+        "heldout_bg_files": len(heldout_bg_paths),
+        "heldout_bg_by_duration": bg_by_dur,
+        "fp_target": args.target_fp_per_hour,
+        "fp_stream": fp_name,
+        "fp_stream_alt": alt_name,
+        "fp_minutes": fp_minutes,
+        "fp_seconds": fp_seconds,
+        "fp_resolution": fp_resolution,
+        "fp_reach": fp_reach,
         "l1_label_counts": ctx["l1_label_counts"],
         "data_dir": os.path.abspath(args.data),
     }
