@@ -26,12 +26,28 @@
 #include "app_wake_verify.h"
 #include "app_wake_verify.hpp"
 #include "esp_http_client.h"
+#include "log_capture.h"
 #include "nvs_mock.h"
 #include "wake_mock.h"
 
 /* Тот же инвариант, но уже на стенде: если кто-то снимет alignas с буферов
  * класса, host-сборка это заметит (в отличие от поведения DFT-мока). */
 static_assert(alignof(kouki::Wake) >= 16, "буферы Wake должны быть выровнены по 16 байт: dl_rfft_f32_run на S3 — SIMD");
+
+/*
+ * Режим сборки стенда (T112 П2).
+ *
+ * Свой макрос, а не CONFIG_KOUKI_WAKE_JUDGE_ENABLED: этот TU не подключает
+ * sdkconfig.h, поэтому до препроцессора теста CONFIG_* не доходят (проверено
+ * `g++ -dM -E`). Каждый режим — своя сборка tools/test-host.sh:
+ *   judge=y → -DWAKE_TEST_JUDGE=1, каталог support/wake/   (два уровня);
+ *   judge=n → -DWAKE_TEST_JUDGE=0, каталог support/wake/legacy (1:1 с master).
+ * Значение обязательное: молчаливый дефолт скрыл бы рассинхрон флагов сборки.
+ */
+#if !defined(WAKE_TEST_JUDGE)
+#error "WAKE_TEST_JUDGE не задан: стенд Wake собирается в двух режимах, см. tools/test-host.sh"
+#endif
+static constexpr bool kJudge = WAKE_TEST_JUDGE != 0;
 
 static int g_checks = 0;
 
@@ -49,6 +65,21 @@ const char *const kNs = KOUKI_CONFIG_NVS_NAMESPACE;
 
 // Размер чанка, которым record_task кормит детектор (fsm/voice_context.hpp:18).
 constexpr int kChunk = 1024;
+
+/** Порог L1 из Kconfig стенда (support/wake/sdkconfig.h) в долях. */
+constexpr float kStandL1Threshold = 45.0f / 100.0f;
+
+/**
+ * Сколько сэмплов скормить, чтобы прошло ровно `steps` инференсных шагов.
+ *
+ * Кадр — 160 сэмплов; инференс идёт на кадрах 30, 40, 50… (первый шаг на 30-м
+ * кадре — app_wake.cpp:589), то есть на N кадрах шагов N/10 - 2. Один шаг =
+ * 100 мс.
+ */
+int samples_for_steps(int steps)
+{
+    return 1600 * (steps + 2);
+}
 
 /** Каталог репозитория от __FILE__ (firmware/test/test_wake.cpp). */
 std::string repo_root()
@@ -117,6 +148,10 @@ void reset_all(bool wake_enabled = true, uint8_t threshold = 65)
     nvs_mock_seed_str(kNs, "srv_token", "0123456789abcdef");
     nvs_mock_seed_u8(kNs, "wake_en", wake_enabled ? 1 : 0);
     nvs_mock_seed_u8(kNs, "wake_th", threshold);
+    /* Уже мигрированная запись (app_config.cpp:122-132): без этого флага
+     * значения >= 90 одноразово переводятся в 65, и проверка верхней границы
+     * слайдера мерила бы миграцию, а не порог. */
+    nvs_mock_seed_u8(kNs, "wake_mig", 1);
     CHECK(kouki_config_init() == ESP_OK, "init() конфигурации -> ESP_OK");
 
     wake_mock_reset();
@@ -179,14 +214,20 @@ static void test_init_disabled()
 
 static void test_init_and_reinit()
 {
-    std::printf("[TEST] 2. init: FFT + три буфера, повторный init — без работы...\n");
+    std::printf("[TEST] 2. init: FFT + буферы, повторный init — без работы...\n");
     reset_all();
+
+    /* Двухуровневый режим добавляет четвёртую аллокацию — арену уровня 1
+     * вместе с огрублённым окном (одна аллокация, app_wake.cpp:293). */
+    const int kBuffers = kJudge ? 4 : 3;
 
     CHECK(kouki_wake_init() == ESP_OK, "init -> ESP_OK");
     CHECK(kouki_wake_is_ready(), "детектор готов");
     CHECK(wake_mock_rfft_inits() == 1, "FFT-инстанс создан один раз");
-    CHECK(wake_mock_heap_caps_calls() == 3, "три буфера: спектрограмма, нормализация, арена");
-    CHECK(wake_mock_heap_caps_spiram_calls() == 3, "все три сначала просят PSRAM, как в образе");
+    CHECK(wake_mock_heap_caps_calls() == kBuffers,
+          kJudge ? "четыре буфера: спектрограмма, нормализация, арена L2, арена L1 + окно"
+                 : "три буфера: спектрограмма, нормализация, арена");
+    CHECK(wake_mock_heap_caps_spiram_calls() == kBuffers, "все буферы сначала просят PSRAM, как в образе");
     /* Мьютекс состояния создаётся лениво и живёт столько же, сколько класс:
      * reset_all() уже вызвал deinit() до сброса счётчиков моков, поэтому здесь
      * ноль созданий означает «мьютекс переиспользован, а не пересоздан». */
@@ -195,7 +236,7 @@ static void test_init_and_reinit()
 
     CHECK(kouki_wake_init() == ESP_OK, "повторный init -> ESP_OK");
     CHECK(wake_mock_rfft_inits() == 1, "повторный init не создаёт второй FFT");
-    CHECK(wake_mock_heap_caps_calls() == 3, "повторный init не выделяет буферы заново");
+    CHECK(wake_mock_heap_caps_calls() == kBuffers, "повторный init не выделяет буферы заново");
 
     kouki_wake_deinit();
     CHECK(!kouki_wake_is_ready(), "после deinit детектор не готов");
@@ -220,6 +261,61 @@ static void test_init_no_mem()
     /* Арена активаций — третий по счёту буфер; первые два должны освободиться. */
     wake_mock_fail_heap_caps_malloc(0);
     CHECK(kouki_wake_init() == ESP_OK, "после освобождения буферов init проходит");
+}
+
+/*
+ * Нехватка памяти ИМЕННО под арену уровня 1 (T112 П2, спека §7/§9).
+ *
+ * Отказ судьи не должен валить станцию: init() возвращает ESP_OK, детектор
+ * готов и продолжает считать спектрограмму, но кандидаты отклоняются
+ * (fail-closed) — без судьи пропускать wake нельзя. Проверка идёт настоящим
+ * путём: мок heap_caps отказывает четвёртой аллокации (её заказывает только
+ * двухуровневая ветка), а не подменяет признак готовности.
+ */
+static void test_judge_no_mem_fail_closed()
+{
+    std::printf("[TEST] 19. нет памяти под арену L1: детектор жив, кандидаты отклоняются...\n");
+    reset_all();
+
+    /* Первые три аллокации (спектрограмма, нормализация, арена L2) проходят,
+     * четвёртая и пятая (PSRAM и INTERNAL для арены L1) — отказ. */
+    wake_mock_fail_heap_caps_malloc_after(3, 2);
+    CHECK(kouki_wake_init() == ESP_OK, "без арены L1 init всё равно ESP_OK (станция работает по кнопке)");
+    CHECK(kouki_wake_is_ready(), "детектор готов: спектрограмма и судья L2 на месте");
+    CHECK(!kouki::wake().host_judge_ready(), "судья помечен недоступным");
+    if (kJudge) {
+        /* Арена L1: сначала PSRAM, потом INTERNAL — две попытки поверх трёх
+         * прежних буферов. */
+        CHECK(wake_mock_heap_caps_calls() == 5, "две попытки на арену L1 (PSRAM и INTERNAL)");
+    } else {
+        CHECK(wake_mock_heap_caps_calls() == 3, "одноуровневый режим арену L1 не просит");
+    }
+
+    kouki_test_log_clear();
+    wake_mock_advance_us(10500 * 1000);
+    kouki_wake_reset();
+
+    const std::vector<int16_t> pcm = load_wav(repo_root() + "/sim/fixtures/mic/ey_gin.wav");
+    if (kJudge) {
+        /* Заказ сбоя уже исчерпан (две попытки в init) — дальше выделений нет
+         * вовсе, поэтому feed() просто проверяет признак готовности судьи. */
+        CHECK(feed_chunks(pcm) == 0, "кандидат отклонён: без судьи wake не пропускается (fail-closed)");
+        CHECK(kouki_test_log_contains("судья недоступен — кандидаты отклоняются (fail-closed)"),
+              "причина названа в журнале");
+        CHECK(kouki::wake().host_judge_l1_calls() == 0,
+              "до инференса L1 дело не дошло: арена не выделена");
+
+        /* Вторая прокрутка того же окна: warning однократный, журнал не забит. */
+        kouki_test_log_clear();
+        kouki_wake_reset();
+        CHECK(feed_chunks(pcm) == 0, "и на второй прокрутке хита нет");
+        CHECK(kouki_test_log_count() == 0, "предупреждение про fail-closed печатается один раз");
+    } else {
+        /* В одноуровневом режиме нет ни арены L1, ни fail-closed: детектор
+         * работает ровно как на master и на фикстуре срабатывает. */
+        CHECK(feed_chunks(pcm) == 1, "одноуровневый режим ловит «эй гин» как прежде");
+        CHECK(kouki_test_log_contains("распознано «эй гин»!"), "лог одноуровневого хита дословно прежний");
+    }
 }
 
 static void test_mute_after_init()
@@ -353,7 +449,7 @@ static void test_fixture_wake_word()
 
 static void test_fixture_threshold()
 {
-    std::printf("[TEST] 9. порог берётся из Config: 65 молчит, 10 ловит постороннюю речь...\n");
+    std::printf("[TEST] 9. порог берётся из Config (NVS), на ходу меняется...\n");
     reset_all(true, 65);
     CHECK(kouki_wake_init() == ESP_OK, "init с порогом 65 -> ESP_OK");
     /* mute_until_us — абсолютное время: окно глушения от init() (10 с)
@@ -362,16 +458,36 @@ static void test_fixture_threshold()
     kouki_wake_reset();
     CHECK(kouki_config_get_wake_threshold() == 65, "порог из NVS прочитан");
 
-    std::vector<int16_t> bystander = load_wav(repo_root() + "/sim/fixtures/mic/bystander_speech.wav");
-    CHECK(feed_chunks(bystander) == 0, "на посторонней речи при пороге 65 хита нет");
+    if (kJudge) {
+        /*
+         * Двухуровневый режим: слайдер NVS масштабирует ТОЛЬКО порог судьи
+         * (65 -> 90, 10 -> 50), L1 берётся из Kconfig и слайдером не
+         * двигается. Поэтому проверяем именно отображение 65/10 на ветку
+         * решения: судья даёт 0.70 — при пороге 90 это отказ, при 50 хит.
+         * Вход L1 при этом настоящий (mock его не подменяет).
+         */
+        kouki::wake().host_set_judge_mock(true, 0.90f, 0.70f);
+        const int one_step_hits = feed_chunks(make_loud(samples_for_steps(2), 3000));
+        CHECK(one_step_hits == 0, "слайдер 65 (порог L2 90%) отклоняет кандидата с l2=0.70");
 
-    /* Порог меняется на ходу — следующий проход должен поймать ложный хит. */
-    CHECK(kouki_config_set_wake_threshold(10) == ESP_OK, "порог 10 принят");
-    /* mute_until_us — абсолютное время: окно глушения от init() (10 с)
-     * прокручиваем, а не обнуляем часы. */
-    wake_mock_advance_us(10500 * 1000);
-    kouki_wake_reset();
-    CHECK(feed_chunks(bystander) > 0, "при пороге 10 та же речь даёт ложный хит");
+        CHECK(kouki_config_set_wake_threshold(10) == ESP_OK, "порог 10 принят");
+        wake_mock_advance_us(10500 * 1000);
+        kouki_wake_reset();
+        CHECK(feed_chunks(make_loud(samples_for_steps(2), 3000)) == 1,
+              "слайдер 10 (порог L2 50%) подтверждает того же кандидата");
+        kouki::wake().host_set_judge_mock(false, 0.0f, 0.0f);
+    } else {
+        std::vector<int16_t> bystander = load_wav(repo_root() + "/sim/fixtures/mic/bystander_speech.wav");
+        CHECK(feed_chunks(bystander) == 0, "на посторонней речи при пороге 65 хита нет");
+
+        /* Порог меняется на ходу — следующий проход должен поймать ложный хит. */
+        CHECK(kouki_config_set_wake_threshold(10) == ESP_OK, "порог 10 принят");
+        /* mute_until_us — абсолютное время: окно глушения от init() (10 с)
+         * прокручиваем, а не обнуляем часы. */
+        wake_mock_advance_us(10500 * 1000);
+        kouki_wake_reset();
+        CHECK(feed_chunks(bystander) > 0, "при пороге 10 та же речь даёт ложный хит");
+    }
 
     CHECK(kouki_config_set_wake_threshold(5) == ESP_ERR_INVALID_ARG, "порог вне 10..95 отбивается");
 }
@@ -405,6 +521,32 @@ static void test_ready_follows_config()
 static void test_two_hits_required()
 {
     std::printf("[TEST] 16. хит только после двух инференсов подряд (m04)...\n");
+
+    if (kJudge) {
+        /* Двухуровневый режим: «два подряд» относится к хитам L1, а судья
+         * спрашивается один раз на кандидата. Проверяем ровно это: один шаг
+         * L1 выше порога — хита нет и судья не зван; два подряд — хит.
+         * Настоящие фикстуры здесь не годятся: их «одиночное» срабатывание
+         * зависит от модели, а не от правила. */
+        reset_all();
+        CHECK(kouki_wake_init() == ESP_OK, "init -> ESP_OK");
+        wake_mock_advance_us(10500 * 1000);
+        kouki_wake_reset();
+        kouki::wake().host_set_judge_mock(true, 0.90f, 0.95f);
+
+        CHECK(feed_chunks(make_loud(samples_for_steps(1), 3000)) == 0,
+              "один хит L1 хитом не считается");
+        CHECK(kouki::wake().host_judge_l2_calls() == 0, "и судья не зван: кандидата ещё нет");
+
+        wake_mock_advance_us(200 * 1000);
+        kouki_wake_reset();
+        CHECK(feed_chunks(make_loud(samples_for_steps(2), 3000)) == 1,
+              "два хита L1 подряд + судья = хит");
+        CHECK(kouki::wake().host_judge_l2_calls() == 1, "судья спрошен один раз на кандидата");
+        kouki::wake().host_set_judge_mock(false, 0.0f, 0.0f);
+        return;
+    }
+
     const std::vector<int16_t> full = load_wav(repo_root() + "/sim/fixtures/mic/ey_gin.wav");
 
     for (uint8_t th : {(uint8_t)10, (uint8_t)20}) {
@@ -492,20 +634,33 @@ static void test_energy_threshold_and_wav_sizes()
     };
 
     // Пик 400 < 500: фильтр отсекает окно ДО инференса, хита нет даже при
-    // пороге вероятности 10 (мутант m10 здесь даёт два хита).
+    // самом низком пороге (мутант m10 здесь даёт два хита).
     reset_all(true, 10);
     CHECK(kouki_wake_init() == ESP_OK, "init -> ESP_OK");
     wake_mock_advance_us(10500 * 1000);
     kouki_wake_reset();
     CHECK(feed_chunks(scaled_to(400)) == 0,
           "пик окна 400 (ниже 500) отсекается энергетическим фильтром");
+    if (kJudge) {
+        CHECK(kouki::wake().host_judge_l1_calls() == 0,
+              "до L1 дело не дошло: окно отсечено по энергии");
+    }
 
     // Пик 520 > 500: фильтр пропускает, детектор срабатывает.
     reset_all(true, 10);
     CHECK(kouki_wake_init() == ESP_OK, "init -> ESP_OK");
     wake_mock_advance_us(10500 * 1000);
     kouki_wake_reset();
+    if (kJudge) {
+        /* Порог L1 из Kconfig (45 %) при слайдере 10 даёт порог L2 50 %;
+         * настоящая L2 на этой записи даёт 0.9986 — хит будет и без подмены,
+         * но подменяем L1, чтобы кейс не зависел от весов модели. */
+        kouki::wake().host_set_judge_mock(true, 0.90f, 0.9986f);
+    }
     CHECK(feed_chunks(scaled_to(520)) > 0, "пик окна 520 проходит фильтр и ловится");
+    if (kJudge) {
+        kouki::wake().host_set_judge_mock(false, 0.0f, 0.0f);
+    }
 
     // WAV-заголовок: RIFF-размер = 36 + data, data-размер = 2 * N.
     reset_all();
@@ -521,6 +676,227 @@ static void test_energy_threshold_and_wav_sizes()
     CHECK(data_field == data_bytes, "data-размер = 2 * N");
     const uint32_t riff_field = (uint32_t)b[4] | ((uint32_t)b[5] << 8);
     CHECK(riff_field == 36u + data_bytes, "RIFF-размер = 36 + data (мутант m34 его портит)");
+}
+
+// ---------------------------------------- двухуровневый режим (T112 П2) ------
+
+/*
+ * Почему двухуровневые кейсы идут через host_set_judge_mock, а не через
+ * настоящие фикстуры.
+ *
+ * Зонд по sim/fixtures/mic (ey_gin, bystander_speech, bystander_tv,\n * followup_speech) показал: на дефолтных порогах (L1 45 %,
+ * L2 90 %) обученная L2 НИ РАЗУ не отклоняет кандидата — там, где L1
+ * срабатывает дважды, L2 даёт 0.9986…0.9998. Отказ воспроизводится только
+ * при L1 = 1 %, то есть ценой пересборки sdkconfig стенда; обрезки слова,
+ * подмешивание ТВ и снижение громкости тоже не помогают (L2 остаётся
+ * 0.9986+). Поэтому вероятности подменяются хуком ПОСЛЕ настоящего
+ * инференса: путь reduce_to_l1() → wake_l1_infer() → wake_l2_infer()
+ * исполняется по-настоящему, пороги и арифметика ветки — тоже, а стенд
+ * видит именно решение порога. Побочный эффект: счётчики вызовов L1/L2
+ * честные, поэтому «L1 ниже порога → судья не зван» проверяется как факт,
+ * а не как намерение.
+ */
+
+static void test_judge_rejects_candidate()
+{
+    std::printf("[TEST] 20. отказ судьи: тихо, без тона, FSM не тронут, preroll цел...\n");
+    reset_all();
+    CHECK(kouki_wake_init() == ESP_OK, "init -> ESP_OK");
+    wake_mock_advance_us(10500 * 1000);
+    kouki_wake_reset();
+    kouki_wake_preroll_clear();
+
+    if (!kJudge) {
+        /* Одноуровневый режим: хуков судьи нет вовсе — так и должно быть
+         * (ветка #else). Проверяем, что проба не «протекла» в API. */
+        CHECK(!kouki::wake().host_judge_ready(), "в одноуровневом режиме судьи нет");
+        return;
+    }
+
+    /* L1 уверенно выше порога, L2 — ниже: два хита L1 дают кандидата, судья
+     * его отклоняет. */
+    kouki::wake().host_set_judge_mock(true, 0.80f, 0.10f);
+
+    /* Наполняем кольцо предзаписи осмысленным сигналом: после отказа оно
+     * обязано остаться нетронутым (станция продолжает слушать). */
+    const std::vector<int16_t> warmup = make_loud(16000, 3000);
+    kouki_wake_feed(warmup.data(), static_cast<int>(warmup.size()));
+    std::vector<int16_t> before(20000, 0);
+    const int preroll_before = kouki_wake_get_preroll(before.data(), static_cast<int>(before.size()));
+    CHECK(preroll_before == 16000, "кольцо заполнено перед проверкой");
+
+    /* Счёт окна начинаем с чистого состояния: прогрев выше прокрутил 100
+     * кадров и уже дал кандидатов, а нам нужен ровно один. reset() кадры и
+     * счётчик «два подряд» обнуляет, кольцо предзаписи — нет (это и
+     * проверяется ниже). */
+    kouki_wake_reset();
+    kouki_test_log_clear();
+    const int l2_before = kouki::wake().host_judge_l2_calls();
+    const std::vector<int16_t> pcm = make_loud(samples_for_steps(2), 3000);
+    const int hits = feed_chunks(pcm);
+
+    CHECK(hits == 0, "отказ судьи не даёт хита: feed() вернул false");
+    CHECK(kouki::wake().host_judge_l2_calls() - l2_before == 1, "на два хита L1 — ровно один вызов судьи");
+    CHECK(kouki_test_log_contains("судья отклонил кандидата"), "отказ записан в журнал");
+    CHECK(!kouki_test_log_contains("wake подтверждён"), "подтверждения не было");
+
+    /* Тихий отказ: кольцо предзаписи цело — иначе начало следующей фразы
+     * пропало бы, а станция должна продолжать слушать. */
+    std::vector<int16_t> after(20000, 0);
+    const int preroll_after = kouki_wake_get_preroll(after.data(), static_cast<int>(after.size()));
+    CHECK(preroll_after == 16000, "кольцо предзаписи не очищено отказом");
+
+    /* FSM не тронут: единственный вход в запись — feed()==true
+     * (fsm/states/idle_state.cpp:59-61), а он вернул false. Тон играется при
+     * входе в Recording, значит и его не было. Проверяем и то, что сам
+     * детектор тон не зовёт вовсе: у него нет такой зависимости. */
+    CHECK(kouki_wake_is_ready(), "детектор остаётся готовым после отказа");
+    std::FILE *f = std::fopen((repo_root() + "/firmware/main/app_wake.cpp").c_str(), "rb");
+    CHECK(f != nullptr, "app_wake.cpp читается для инварианта «тон не у детектора»");
+    std::string src;
+    for (int ch = std::fgetc(f); ch != EOF; ch = std::fgetc(f)) {
+        src.push_back(static_cast<char>(ch));
+    }
+    std::fclose(f);
+    CHECK(src.find("kouki_tone") == std::string::npos, "детектор не зовёт тон");
+
+    /* И дальше детектор жив: настоящая запись проходит и подтверждается. */
+    kouki::wake().host_set_judge_mock(false, 0.0f, 0.0f);
+    wake_mock_advance_us(10500 * 1000);
+    kouki_wake_reset();
+    const std::vector<int16_t> wav = load_wav(repo_root() + "/sim/fixtures/mic/ey_gin.wav");
+    CHECK(feed_chunks(wav) == 1, "после отказа настоящая запись ловится как прежде");
+}
+
+static void test_judge_l1_below_threshold()
+{
+    std::printf("[TEST] 21. L1 ниже порога: судья не зовётся вовсе...\n");
+    reset_all();
+    CHECK(kouki_wake_init() == ESP_OK, "init -> ESP_OK");
+    wake_mock_advance_us(10500 * 1000);
+    kouki_wake_reset();
+
+    if (!kJudge) {
+        CHECK(!kouki::wake().host_judge_ready(), "одноуровневый режим: судьи нет");
+        return;
+    }
+
+    /* L1 заведомо ниже порога, L2 — заведомо выше: если бы судья звался, хит
+     * был бы. Ноль хитов здесь доказывает, что до L2 дело не дошло. */
+    kouki::wake().host_set_judge_mock(true, kStandL1Threshold - 0.05f, 0.99f);
+    kouki_test_log_clear();
+    const std::vector<int16_t> pcm = make_loud(samples_for_steps(4), 3000);
+    CHECK(feed_chunks(pcm) == 0, "хита нет: L1 не дотянул до порога");
+    CHECK(kouki::wake().host_judge_l1_calls() >= 4, "L1 считался на каждом инференсном шаге");
+    CHECK(kouki::wake().host_judge_l2_calls() == 0, "судья не вызван ни разу");
+    CHECK(!kouki_test_log_contains("судья отклонил"), "и отклонять нечего было");
+}
+
+static void test_judge_confirms_candidate()
+{
+    std::printf("[TEST] 22. подтверждение судьи: хит, лог с двумя числами...\n");
+    reset_all();
+    CHECK(kouki_wake_init() == ESP_OK, "init -> ESP_OK");
+    wake_mock_advance_us(10500 * 1000);
+    kouki_wake_reset();
+
+    if (!kJudge) {
+        return;
+    }
+
+    kouki::wake().host_set_judge_mock(true, 0.80f, 0.95f);
+    kouki_test_log_clear();
+    const std::vector<int16_t> pcm = make_loud(samples_for_steps(2), 3000);
+    CHECK(feed_chunks(pcm) == 1, "два хита L1 + судья выше порога = один хит");
+    CHECK(kouki::wake().host_judge_l2_calls() == 1, "судья спрошен ровно один раз");
+    CHECK(kouki_test_log_contains("wake подтверждён (l1=0.80, l2=0.95)"),
+          "в журнале оба числа — по ним разбирают ложные срабатывания");
+}
+
+/*
+ * Порог L2 в двухуровневом режиме — дефолт Kconfig, сдвинутый слайдером NVS
+ * от нейтрали 65 (спека §7). Ветка живёт в анонимном namespace app_wake.cpp,
+ * поэтому наблюдаем её по логу init(): он печатает и действующий порог L2, и
+ * положение слайдера.
+ */
+static void test_judge_threshold_from_nvs()
+{
+    std::printf("[TEST] 23. порог L2: слайдер NVS сдвигает дефолт Kconfig...\n");
+
+    struct Case {
+        uint8_t nvs;
+        const char *expected;
+        const char *why;
+    };
+    const Case cases[] = {
+        {65, "l2 90%", "нейтраль 65 -> дефолт Kconfig 90"},
+        {10, "l2 50%", "низ слайдера -> нижняя граница 50"},
+        {95, "l2 99%", "верх слайдера -> верхняя граница 99"},
+    };
+
+    for (const Case &c : cases) {
+        reset_all(true, c.nvs);
+        kouki_test_log_clear();
+        CHECK(kouki_wake_init() == ESP_OK, "init -> ESP_OK");
+        if (kJudge) {
+            CHECK(kouki_test_log_contains(c.expected), c.why);
+            CHECK(kouki_test_log_contains("пороги l1 45%"), "порог L1 берётся только из Kconfig");
+        } else {
+            CHECK(kouki_test_log_contains("microWakeWord INT8"), "одноуровневый лог дословно прежний");
+        }
+    }
+    reset_all();
+}
+
+/*
+ * reduce_to_l1(): окно 148x40 огрубляется в 74x20 попарным средним — ровно та
+ * же операция, что у тренера (tools/train_wake_pair.py). Ошибка в ней (сдвиг
+ * на единицу, среднее вместо суммы, мел-бины по строкам вместо кадров) даёт
+ * L1 не те признаки, и детектор деградирует молча, поэтому сверяем арифметику
+ * по всем ячейкам, а не выборочно.
+ */
+static void test_judge_reduce_to_l1()
+{
+    std::printf("[TEST] 24. огрубление окна 148x40 -> 74x20 попарным средним...\n");
+    reset_all();
+    CHECK(kouki_wake_init() == ESP_OK, "init -> ESP_OK");
+    wake_mock_advance_us(10500 * 1000);
+    kouki_wake_reset();
+
+    if (!kJudge) {
+        CHECK(!kouki::wake().host_judge_ready(), "одноуровневый режим: окна L1 нет");
+        return;
+    }
+
+    const std::vector<int16_t> pcm = make_loud(samples_for_steps(1), 3000);
+    feed_chunks(pcm);
+
+    const float *norm = kouki::wake().host_norm_spec();
+    const float *l1 = kouki::wake().host_l1_spec();
+    CHECK(norm != nullptr, "нормированная спектрограмма есть");
+    CHECK(l1 != nullptr, "огрублённое окно L1 есть");
+
+    int mismatches = 0;
+    float worst = 0.0f;
+    for (int f = 0; f < 74; f++) {
+        for (int m = 0; m < 20; m++) {
+            const float a = norm[(2 * f) * 40 + 2 * m];
+            const float b = norm[(2 * f) * 40 + 2 * m + 1];
+            const float c = norm[(2 * f + 1) * 40 + 2 * m];
+            const float d = norm[(2 * f + 1) * 40 + 2 * m + 1];
+            const float want = 0.25f * (a + b + c + d);
+            const float got = l1[f * 20 + m];
+            const float diff = want > got ? want - got : got - want;
+            if (diff > 1e-6f) {
+                mismatches++;
+                if (diff > worst) {
+                    worst = diff;
+                }
+            }
+        }
+    }
+    CHECK(mismatches == 0, "все 1480 ячеек окна L1 = среднее своего блока 2x2");
+    CHECK(worst <= 1e-6f, "расхождение не больше 1e-6");
 }
 
 // --------------------------------------------------- ASR-подтверждение ------
@@ -724,6 +1100,7 @@ int main()
     test_init_disabled();
     test_init_and_reinit();
     test_init_no_mem();
+    test_judge_no_mem_fail_closed();
     test_mute_after_init();
     test_mute_and_reset_facade();
     test_preroll_ring();
@@ -741,6 +1118,15 @@ int main()
     test_verify_failures();
     test_facade();
 
-    std::printf("=== Wake: %d проверок PASS ===\n", g_checks);
+    /* Двухуровневые кейсы — в конце: они подменяют вероятности хуком, и хотя
+     * каждый начинается с reset_all()/init(), так проще видеть в выводе, что
+     * весь прежний набор (1:1 с master) прошёл до них. */
+    test_judge_rejects_candidate();
+    test_judge_l1_below_threshold();
+    test_judge_confirms_candidate();
+    test_judge_threshold_from_nvs();
+    test_judge_reduce_to_l1();
+
+    std::printf("=== Wake (%s): %d проверок PASS ===\n", kJudge ? "два уровня" : "один уровень", g_checks);
     return 0;
 }

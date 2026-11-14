@@ -1,0 +1,50 @@
+# wake-one-level — одноуровневый режим детектора (KOUKI_WAKE_JUDGE_ENABLED=n):
+# тот же путь «услышали слово → запись», но подтверждение печатается прежним
+# литералом `распознано «эй гин»! prob=… (порог NVS=…)`.
+#
+# ПОЧЕМУ ВНЕ `--all`. `sim-run.sh --all` обходит `sim/scenarios/*.scenario` без
+# рекурсии, а прогон берёт ОДИН каталог сборки. Стенд по умолчанию собирается
+# двухуровневым (`sim/sdkconfig.sim.defaults`: CONFIG_KOUKI_WAKE_JUDGE_ENABLED=y),
+# и в нём литерала `распознано «эй гин»!` не бывает вовсе — ветка `#else` не
+# компилируется. Поэтому этот сценарий запускается ОТДЕЛЬНОЙ командой на
+# одноуровневом образе:
+#
+#   bash tools/build-linux.sh --sim --sim-mic \
+#       --extra-defaults /srv/kouki-workspace/_scratch/t112-onelevel.defaults \
+#       --build-dir /srv/kouki-workspace/_scratch/build-t112-p3-onelevel
+#   bash tools/sim-run.sh --build /srv/kouki-workspace/_scratch/build-t112-p3-onelevel \
+#       --scenario sim/scenarios/special/wake-one-level.scenario
+#
+# где t112-onelevel.defaults содержит строку
+#   # CONFIG_KOUKI_WAKE_JUDGE_ENABLED is not set
+# (файл лежит в _scratch и в git не входит: он переключает режим сборки, а не
+# является частью стенда). Смысл прогона — доказать, что возврат к прежнему
+# поведению 1:1 жив: та же модель, порог из NVS-слайдера, прежний текст лога.
+max-seconds: 20
+nvs: wake
+
+# Модель стартует с mute(10000) (firmware/main/app_wake.cpp:188), детектор готов
+# на ~0.65 с — слушает с ~10.65 с. Фикстура подаётся за окном, дважды (как в
+# wake.scenario): запись 1.39 с короче окна модели 1 с по числу инференсных
+# шагов, и второй проход снимает зависимость от фазы окна.
+11.20 i2s_wav 1 sim/fixtures/mic/ey_gin.wav
+12.80 i2s_wav 1 sim/fixtures/mic/ey_gin.wav
+15.50 serial state
+18.00 stop
+
+expect:
+# Одноуровневая ветка: прежний литерал с вероятностью и порогом из NVS.
++ распознано «эй гин»
++ порог NVS=
+# В одноуровневом режиме второго уровня нет вовсе.
+- детектор «эй гин» готов: два уровня INT8
+- судья отклонил кандидата
+- wake подтверждён (l1=
++ [FSM: IDLE -> RECORDING]
+# Микрофон читается. Без номера строки: ESP_RETURN_ON_ERROR печатает
+# «__FUNCTION__(__LINE__)», номер сдвигается вместе с app_voice.cpp —
+# с номером ожидание умирало молча (см. docs/sim.md, «Грабли»).
+- read_mic(
+- Guru Meditation
+- abort()
+- assert failed

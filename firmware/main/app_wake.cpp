@@ -11,7 +11,23 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/task.h"
+#include "sdkconfig.h"
+
+/* Двухуровневый режим (T112 §7).
+ *
+ * JUDGE_ENABLED=n — ровно прежняя сборка: одна модель microWakeWord 148x40,
+ * порог из NVS. Поведение и тексты логов не меняются.
+ *
+ * JUDGE_ENABLED=y — два уровня: L1 (74x20, мини-CNN «детектор движения») и
+ * судья L2 (148x40, отдельно обученная модель того же формата). Старая
+ * одноуровневая модель при этом не подключается: её роль играет L2, поэтому
+ * образ не несёт два набора одинаковых по размеру весов. */
+#if defined(CONFIG_KOUKI_WAKE_JUDGE_ENABLED)
+#include "wake_model_ey_gin_l1.h"
+#include "wake_model_ey_gin_l2.h"
+#else
 #include "wake_model_ey_gin.h"
+#endif
 
 namespace kouki {
 namespace {
@@ -29,13 +45,83 @@ const int16_t kMelBinEdges[Wake::kMelBins + 2] = {
 /* Сколько ячеек спектрограммы модели (кадры × mel-бины). */
 constexpr int kTotalCells = Wake::kModelFrames * Wake::kMelBins;
 
+#if defined(CONFIG_KOUKI_WAKE_JUDGE_ENABLED)
+/* Сколько ячеек в огрублённом окне уровня 1 (74 × 20). */
+constexpr int kJudgeCells = Wake::kJudgeFrames * Wake::kJudgeMelBins;
+
+/*
+ * ШКАЛА ПОРОГОВ — ПРОЦЕНТЫ вероятности (0..100), одна на все три опции и на
+ * слайдер NVS: `45` означает «prob ≥ 0.45», `90` — «prob ≥ 0.90». В сравнение
+ * значения переводятся делением на 100 — так же, как это делал одноуровневый
+ * `KOUKI_WAKE_THRESHOLD` (до T112). Доли 0.20/0.30 из отчёта тренера — это
+ * 20 % и 30 %; прошивочные дефолты спеки §7 (45/90) в той же шкале строже,
+ * поэтому детектор на них работает в другой рабочей точке (см. отчёт П2).
+ */
+
+/* Нейтраль слайдера: при этом значении NVS-порог судьи равен
+ * KOUKI_WAKE_L2_THRESHOLD. 65 — заводское значение порога (app_config.h:28),
+ * оно же дефолт миграции, поэтому «из коробки» действуют ровно пороги спеки. */
+constexpr int kNvsNeutral = KOUKI_CONFIG_DEFAULT_WAKE_THRESHOLD;
+
+constexpr int clamp_int(int v, int lo, int hi)
+{
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+/*
+ * Порог судьи L2 в процентах. Спека §7: порог L1 — только Kconfig, а слайдер
+ * «Порог уверенности» из NVS в двухуровневом режиме масштабирует L2. Реализация
+ * масштабирования — сдвиг: на сколько процентов слайдер ушёл от нейтрали 65, на
+ * столько же сдвигается порог судьи. Смысл UI сохраняется («меньше —
+ * чувствительнее»), дефолт спеки работает при нетронутой NVS, диапазон
+ * ограничен разрешённым для L2 (50..99), чтобы слайдер 10..95 не выводил
+ * судью за границы Kconfig.
+ */
+constexpr int kL2MinPercent = 50;
+constexpr int kL2MaxPercent = 99;
+
+constexpr uint8_t l2_threshold_percent(uint8_t nvs)
+{
+    return (uint8_t)clamp_int(CONFIG_KOUKI_WAKE_L2_THRESHOLD + (int)nvs - kNvsNeutral,
+                              kL2MinPercent, kL2MaxPercent);
+}
+
+#else  // CONFIG_KOUKI_WAKE_JUDGE_ENABLED
+
+/* Одноуровневый режим (JUDGE_ENABLED=n): шкала прежняя — порог прямо из NVS,
+ * дефолты KOUKI_WAKE_THRESHOLD. Второй модели и судьи нет вовсе. */
+#endif  // CONFIG_KOUKI_WAKE_JUDGE_ENABLED
+
+#if defined(CONFIG_KOUKI_WAKE_JUDGE_ENABLED)
+/* Сколько float в арене активаций судьи (148x40 даёт 35520 float = 138.8 КБ). */
+constexpr int kArenaFloats = WAKE_L2_ARENA_FLOATS;
+#else
+/* Одноуровневый режим: та же арена одноуровневой модели. */
+constexpr int kArenaFloats = WAKE_MODEL_ARENA_FLOATS;
+#endif
+
 /* Значение «тишины» в логарифмическом mel-спектре: log(1e-6). */
 constexpr float kSilenceMelLog = -13.81551f;
 
 /* Модель и раскладка спектрограммы обязаны совпадать: иначе инференс молча
  * читает не те кадры. Проверяем на этапе компиляции. */
+#if defined(CONFIG_KOUKI_WAKE_JUDGE_ENABLED)
+static_assert(Wake::kModelFrames == WAKE_L2_MODEL_FRAMES, "кадров судьи L2 не совпало");
+static_assert(Wake::kMelBins == WAKE_L2_MEL_BINS, "mel-бинов судьи L2 не совпало");
+static_assert(Wake::kJudgeFrames == WAKE_L1_MODEL_FRAMES, "кадров детектора L1 не совпало");
+static_assert(Wake::kJudgeMelBins == WAKE_L1_MEL_BINS, "mel-бинов детектора L1 не совпало");
+/* Огрубление ровно вдвое: 148 -> 74 кадров и 40 -> 20 mel-бинов. Иначе
+ * reduce-to-L1 в прошивке разойдётся с reduce_to_l1() тренера, и модель
+ * получит не те признаки, на которых обучена. */
+static_assert(Wake::kModelFrames == 2 * Wake::kJudgeFrames, "окно L1 не вдвое короче окна L2");
+static_assert(Wake::kMelBins == 2 * Wake::kJudgeMelBins, "mel L1 не вдвое грубее L2");
+/* Обе арены вместе обязаны влезать в бюджет спеки §6.1 (250 КБ PSRAM). */
+static_assert((WAKE_L2_ARENA_FLOATS + WAKE_L1_ARENA_FLOATS) * sizeof(float) <= 250u * 1024u,
+              "арены L1+L2 не влезают в бюджет 250 КБ PSRAM (спека §6.1)");
+#else
 static_assert(Wake::kModelFrames == WAKE_MODEL_FRAMES, "кадров модели не совпало");
 static_assert(Wake::kMelBins == WAKE_MODEL_MELS, "mel-бинов модели не совпало");
+#endif
 static_assert(Wake::kFftPoints == 512, "FFT модели рассчитана на 512 точек");
 
 }  // namespace
@@ -90,6 +176,32 @@ void Wake::reset_locked()
     memset(m_pcm_window, 0, sizeof(m_pcm_window));
     memset(m_frame_peak, 0, sizeof(m_frame_peak));
 }
+
+#if defined(CONFIG_KOUKI_WAKE_JUDGE_ENABLED)
+/*
+ * Огрублённое окно уровня 1 из уже нормированной спектрограммы: mel-бины
+ * попарным средним 40→20, кадры попарным средним 148→74. Ровно та же
+ * операция, что reduce_to_l1() тренера (tools/train_wake_pair.py:210-214):
+ * L1 обучен на таком окне, и любое расхождение порядка свёртки/усреднения
+ * дало бы ей не те признаки. Второй проход по PCM и второй FFT не нужны:
+ * m_norm_spec уже посчитан для судьи на этом же шаге.
+ */
+void Wake::reduce_to_l1()
+{
+    const float *src = m_norm_spec;  // 148 кадров × 40 mel
+    float *dst = m_l1_spec;          // 74 кадра × 20 mel
+
+    for (int f = 0; f < kJudgeFrames; f++) {
+        for (int m = 0; m < kJudgeMelBins; m++) {
+            const float a = src[(2 * f) * kMelBins + 2 * m];
+            const float b = src[(2 * f) * kMelBins + 2 * m + 1];
+            const float c = src[(2 * f + 1) * kMelBins + 2 * m];
+            const float d = src[(2 * f + 1) * kMelBins + 2 * m + 1];
+            dst[f * kJudgeMelBins + m] = 0.25f * (a + b + c + d);
+        }
+    }
+}
+#endif  // CONFIG_KOUKI_WAKE_JUDGE_ENABLED
 
 esp_err_t Wake::init()
 {
@@ -154,13 +266,15 @@ esp_err_t Wake::init()
     }
     memset(m_norm_spec, 0, kTotalCells * sizeof(float));
 
-    /* Буфер промежуточных активаций инференса (142 КБ) в PSRAM */
-    m_infer_arena = (float *)heap_caps_malloc(WAKE_MODEL_ARENA_FLOATS * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    /* Арена промежуточных активаций инференса (142 КБ) в PSRAM. В двухуровневом
+     * режиме она принадлежит судье L2: окно у него то же 148x40, что у
+     * одноуровневой модели, поэтому и размер арены тот же. */
+    m_infer_arena = (float *)heap_caps_malloc(kArenaFloats * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!m_infer_arena) {
-        m_infer_arena = (float *)heap_caps_malloc(WAKE_MODEL_ARENA_FLOATS * sizeof(float), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        m_infer_arena = (float *)heap_caps_malloc(kArenaFloats * sizeof(float), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
     if (!m_infer_arena) {
-        ESP_LOGE(TAG, "не удалось выделить память под арену активаций (%u байт)", (unsigned)(WAKE_MODEL_ARENA_FLOATS * sizeof(float)));
+        ESP_LOGE(TAG, "не удалось выделить память под арену активаций (%u байт)", (unsigned)(kArenaFloats * sizeof(float)));
         free(m_norm_spec);
         m_norm_spec = nullptr;
         free(m_spectrogram);
@@ -170,18 +284,64 @@ esp_err_t Wake::init()
         unlock_state();
         return ESP_ERR_NO_MEM;
     }
-    memset(m_infer_arena, 0, WAKE_MODEL_ARENA_FLOATS * sizeof(float));
+    memset(m_infer_arena, 0, kArenaFloats * sizeof(float));
+
+#if defined(CONFIG_KOUKI_WAKE_JUDGE_ENABLED)
+    /* Арена L1 и её огрублённое окно (17.5 КБ + 5.9 КБ): одна аллокация, окно
+     * сразу за ареной. Смещение 4480 float = 17920 байт кратно 16, поэтому
+     * окно выровнено так же, как арена. */
+    m_judge_arena = (float *)heap_caps_malloc((WAKE_L1_ARENA_FLOATS + kJudgeCells) * sizeof(float),
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!m_judge_arena) {
+        m_judge_arena = (float *)heap_caps_malloc((WAKE_L1_ARENA_FLOATS + kJudgeCells) * sizeof(float),
+                                                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (m_judge_arena) {
+        memset(m_judge_arena, 0, (WAKE_L1_ARENA_FLOATS + kJudgeCells) * sizeof(float));
+        m_l1_spec = m_judge_arena + WAKE_L1_ARENA_FLOATS;
+        m_judge_ok = true;
+    } else {
+        /* Детектор не падает: без судьи он бесполезен, но станция должна
+         * продолжать работать по кнопке. Кандидаты L1 будут отклоняться
+         * (fail-closed), причина — в логе ниже. */
+        m_l1_spec = nullptr;
+        m_judge_ok = false;
+        ESP_LOGE(TAG, "не удалось выделить память под арену уровня 1 (%u байт): судья недоступен, "
+                      "кандидаты будут отклоняться (fail-closed)",
+                 (unsigned)((WAKE_L1_ARENA_FLOATS + kJudgeCells) * sizeof(float)));
+    }
+#endif
 
     m_step_counter = 0;
     m_frames_collected = 0;
     m_consecutive_hits = 0;
+    m_judge_warned = false;
+#ifndef ESP_PLATFORM
+    /* Счётчики вызовов судьи — наблюдаемая величина стенда: сбрасываем вместе
+     * с состоянием, чтобы «L1 ниже порога → L2 не звали» мерялось от init. */
+    m_host_l1_calls = 0;
+    m_host_l2_calls = 0;
+#endif
     m_initialized = true;
     m_ready.store(true, std::memory_order_release);
 
+#if defined(CONFIG_KOUKI_WAKE_JUDGE_ENABLED)
+    /* В двухуровневом режиме в лог идут три числа: вес L1, вес L2 и пороги
+     * (L1 — только Kconfig, L2 — с учётом слайдера NVS). Порог L2 печатаем
+     * уже масштабированным: по логу видно, что реально действует. */
+    const uint8_t l2_pct = l2_threshold_percent(m_config.wake_threshold());
+    unlock_state();
+    ESP_LOGI(TAG, "детектор «эй гин» готов: два уровня INT8 (l1 %u байт, l2 %u байт), "
+                  "пороги l1 %u%%, l2 %u%% (слайдер NVS %u%%), окно %d с",
+             (unsigned)WAKE_L1_MODEL_LEN, (unsigned)WAKE_L2_MODEL_LEN,
+             (unsigned)CONFIG_KOUKI_WAKE_L1_THRESHOLD, (unsigned)l2_pct,
+             (unsigned)m_config.wake_threshold(), 1);
+#else
     const uint8_t th = m_config.wake_threshold();
     unlock_state();
     ESP_LOGI(TAG, "детектор «эй гин» готов: microWakeWord INT8 (%u байт), порог %u%% (%.2f), окно %d с",
              (unsigned)WAKE_MODEL_EY_GIN_LEN, (unsigned)th, (double)th / 100.0, 1);
+#endif
 
     /* Первые секунды после старта — щелчки включения и DC-переход микрофона;
        на пороге 65 % они дают ложный хит. Глушим детектор, пока тракт не уляжется. */
@@ -211,6 +371,14 @@ void Wake::deinit()
         free(m_infer_arena);
         m_infer_arena = nullptr;
     }
+    if (m_judge_arena) {
+        /* Арена L1 и огрублённое окно — одна аллокация, второй free не нужен. */
+        free(m_judge_arena);
+        m_judge_arena = nullptr;
+        m_l1_spec = nullptr;
+    }
+    m_judge_ok = false;
+    m_judge_warned = false;
     reset_locked();
     if (locked) {
         unlock_state();
@@ -373,7 +541,18 @@ bool Wake::feed(const int16_t *pcm, int samples)
     }
 
     bool detected = false;
+#if defined(CONFIG_KOUKI_WAKE_JUDGE_ENABLED)
+    /* Шкала порогов — ПРОЦЕНТЫ вероятности, как у KOUKI_WAKE_THRESHOLD и
+     * слайдера NVS: 90 в Kconfig означает prob >= 0.90. Сравнение делаем в
+     * долях, поделив конфиг на 100 один раз на вызов feed(). */
+    const float l1_threshold = (float)CONFIG_KOUKI_WAKE_L1_THRESHOLD / 100.0f;
+    /* Слайдер NVS в двухуровневом режиме масштабирует порог судьи (спека §7),
+     * L1 берётся только из Kconfig: второго слайдера в UI нет. */
+    const uint8_t l2_nvs = m_config.wake_threshold();
+    const float l2_threshold = (float)l2_threshold_percent(l2_nvs) / 100.0f;
+#else
     const float threshold = (float)m_config.wake_threshold() / 100.0f;
+#endif
 
     for (int i = 0; i < samples; i++) {
         int16_t val = pcm[i];
@@ -441,6 +620,69 @@ bool Wake::feed(const int16_t *pcm, int samples)
                     m_norm_spec[c] = (m_spectrogram[c] - mean) / std;
                 }
 
+#if defined(CONFIG_KOUKI_WAKE_JUDGE_ENABLED)
+                /* Уровень 1: лёгкий детектор движения на огрублённом окне
+                 * 74x20. Считается на КАЖДОМ инференсном шаге (100 мс) —
+                 * второй проход по PCM не нужен, спектрограмма уже готова.
+                 * Ниже порога L1 кандидата нет: счётчик «два подряд» сбрасываем
+                 * и судью не зовём вообще. */
+                /* Fail-closed (спека §7/§9): без арены L1 судья немой, и
+                 * пропускать wake нельзя. Проверяем ДО reduce_to_l1(): без
+                 * этой ветки разыменовали бы nullptr и уронили станцию.
+                 * Лог — однократный: причина уже записана в init(), а повтор
+                 * каждые 100 мс забил бы журнал на сутки вперёд. */
+                if (!m_judge_ok || !m_l1_spec) {
+                    m_consecutive_hits = 0;
+                    if (!m_judge_warned) {
+                        m_judge_warned = true;
+                        ESP_LOGW(TAG, "судья недоступен — кандидаты отклоняются (fail-closed)");
+                    }
+                    continue;
+                }
+
+                reduce_to_l1();
+                float l1_prob = wake_l1_infer(m_l1_spec, m_judge_arena);
+#ifndef ESP_PLATFORM
+                m_host_l1_calls++;
+                if (m_host_mock) {
+                    l1_prob = m_host_l1_prob;
+                }
+#endif
+
+                if (l1_prob < l1_threshold) {
+                    m_consecutive_hits = 0;
+                    continue;
+                }
+
+                m_consecutive_hits++;
+                if (m_consecutive_hits < 2) {
+                    continue;
+                }
+
+                /* Два хита L1 подряд — кандидат. Судья L2 получает ТО ЖЕ окно
+                 * m_norm_spec 148x40, на котором только что сработал L1. */
+                float l2_prob = wake_l2_infer(m_norm_spec, m_infer_arena);
+#ifndef ESP_PLATFORM
+                m_host_l2_calls++;
+                if (m_host_mock) {
+                    l2_prob = m_host_l2_prob;
+                }
+#endif
+                if (l2_prob >= l2_threshold) {
+                    m_consecutive_hits = 0;
+                    reset_locked();
+                    if (esp_timer_get_time() >= m_mute_until_us.load(std::memory_order_acquire)) {
+                        ESP_LOGI(TAG, "wake подтверждён (l1=%.2f, l2=%.2f)", (double)l1_prob, (double)l2_prob);
+                        detected = true;
+                    }
+                } else {
+                    /* Тихий отказ: ни тона, ни записи, ни влияния на FSM.
+                     * Preroll НЕ чистим — станция продолжает слушать, и начало
+                     * следующей фразы не должно пропасть. */
+                    m_consecutive_hits = 0;
+                    ESP_LOGI(TAG, "судья отклонил кандидата (l1=%.2f, l2=%.2f)", (double)l1_prob, (double)l2_prob);
+                }
+#else
                 float prob = wake_model_ey_gin_infer(m_norm_spec, m_infer_arena);
 
                 /* Диагностика: видно почти-срабатывания, по ним подбирается порог. */
@@ -467,6 +709,7 @@ bool Wake::feed(const int16_t *pcm, int samples)
                         detected = true;
                     }
                 }
+#endif
             }
         }
     }
@@ -480,6 +723,19 @@ Wake &wake()
     static Wake s_instance(config(), http());
     return s_instance;
 }
+
+#ifndef ESP_PLATFORM
+/* Хуки host-стенда (T112 П2): в образ не попадают — ветка только для сборки
+ * стендов, где нет ESP_PLATFORM. Подмена вероятностей стоит ПОСЛЕ настоящего
+ * инференса (см. feed()), поэтому ни пороги, ни арифметика L1/L2 не меняются,
+ * а счётчики вызовов остаются честными. */
+void Wake::host_set_judge_mock(bool enabled, float l1_prob, float l2_prob)
+{
+    m_host_mock = enabled;
+    m_host_l1_prob = l1_prob;
+    m_host_l2_prob = l2_prob;
+}
+#endif
 
 }  // namespace kouki
 

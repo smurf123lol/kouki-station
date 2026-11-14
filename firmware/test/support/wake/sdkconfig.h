@@ -28,4 +28,14 @@
 #define CONFIG_KOUKI_WAKE_VERIFY 1
 #define CONFIG_KOUKI_WAKE_VERIFY_TIMEOUT_MS 4000
 
+/*
+ * Двухуровневый детектор (T112 П2) — как в символьной сборке по умолчанию:
+ * судья включён, пороги 45 % и 90 % (спека §7). Обратная совместимость
+ * (KOUKI_WAKE_JUDGE_ENABLED=0) проверяется ВТОРОЙ сборкой этого же стенда
+ * через каталог legacy/ — там этих трёх макросов нет.
+ */
+#define CONFIG_KOUKI_WAKE_JUDGE_ENABLED 1
+#define CONFIG_KOUKI_WAKE_L1_THRESHOLD 45
+#define CONFIG_KOUKI_WAKE_L2_THRESHOLD 90
+
 #endif  // KOUKI_TEST_SDKCONFIG_SEEN

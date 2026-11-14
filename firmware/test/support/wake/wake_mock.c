@@ -270,6 +270,7 @@ int wake_mock_rfft_runs(void)
 static int s_heap_calls = 0;
 static int s_heap_spiram_calls = 0;
 static int s_heap_fail_times = 0;
+static int s_heap_ok_before_fail = 0;
 
 void *heap_caps_malloc(size_t size, uint32_t caps)
 {
@@ -277,7 +278,11 @@ void *heap_caps_malloc(size_t size, uint32_t caps)
     if ((caps & MALLOC_CAP_SPIRAM) != 0) {
         s_heap_spiram_calls++;
     }
-    if (s_heap_fail_times > 0) {
+    /* Отложенный сбой (T112 П2): сначала пропускаем ok_calls успешных
+       выделений, и только потом начинаем отказывать. */
+    if (s_heap_ok_before_fail > 0) {
+        s_heap_ok_before_fail--;
+    } else if (s_heap_fail_times > 0) {
         s_heap_fail_times--;
         return NULL;
     }
@@ -286,6 +291,13 @@ void *heap_caps_malloc(size_t size, uint32_t caps)
 
 void wake_mock_fail_heap_caps_malloc(int times)
 {
+    s_heap_fail_times = times;
+    s_heap_ok_before_fail = 0;
+}
+
+void wake_mock_fail_heap_caps_malloc_after(int ok_calls, int times)
+{
+    s_heap_ok_before_fail = ok_calls > 0 ? ok_calls : 0;
     s_heap_fail_times = times;
 }
 
@@ -342,5 +354,6 @@ void wake_mock_reset(void)
     s_heap_calls = 0;
     s_heap_spiram_calls = 0;
     s_heap_fail_times = 0;
+    s_heap_ok_before_fail = 0;
     s_now_us = 0;
 }
