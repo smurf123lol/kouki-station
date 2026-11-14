@@ -1150,8 +1150,9 @@ def error_repeat_idx(ws, p, labels, th, repeat, only_gate=True):
     """
     labels = np.asarray(labels, dtype=np.float32)
     gate = ws.gate_mask() if only_gate else np.ones(len(ws), dtype=bool)
-    wrong = (labels == 0.0) & (p >= th) & gate
-    cand = np.where(wrong)[0].astype(np.int64)
+    wrong_neg = (labels == 0.0) & (p >= th) & gate
+    wrong_pos = (labels == 1.0) & (p < 0.50)
+    cand = np.where(wrong_neg | wrong_pos)[0].astype(np.int64)
     if repeat <= 1 or len(cand) == 0:
         info = {"pass": int(len(cand)), "repeated": 0, "copies": 0,
                 "gate_neg": int(np.sum((labels == 0.0) & gate)),
