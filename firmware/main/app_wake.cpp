@@ -49,6 +49,34 @@ constexpr int kTotalCells = Wake::kModelFrames * Wake::kMelBins;
 /* Сколько ячеек в огрублённом окне уровня 1 (74 × 20). */
 constexpr int kJudgeCells = Wake::kJudgeFrames * Wake::kJudgeMelBins;
 
+#ifndef WAKE_CONFIG_DECISION_MODE
+#define WAKE_CONFIG_DECISION_MODE   0
+#endif
+#ifndef WAKE_CONFIG_TH_L1_INVOKE
+#define WAKE_CONFIG_TH_L1_INVOKE    0.35f
+#endif
+#ifndef WAKE_CONFIG_TH_L1_NOM
+#define WAKE_CONFIG_TH_L1_NOM       0.45f
+#endif
+#ifndef WAKE_CONFIG_TH_L2_FLOOR
+#define WAKE_CONFIG_TH_L2_FLOOR     0.65f
+#endif
+#ifndef WAKE_CONFIG_TH_L2_NOM
+#define WAKE_CONFIG_TH_L2_NOM       0.80f
+#endif
+#ifndef WAKE_CONFIG_COMBO_THRESHOLD
+#define WAKE_CONFIG_COMBO_THRESHOLD 0.55f
+#endif
+#ifndef WAKE_CONFIG_DYNAMIC_K
+#define WAKE_CONFIG_DYNAMIC_K       2.0f
+#endif
+#ifndef WAKE_CONFIG_DYNAMIC_MIN
+#define WAKE_CONFIG_DYNAMIC_MIN     0.70f
+#endif
+#ifndef WAKE_CONFIG_DYNAMIC_MAX
+#define WAKE_CONFIG_DYNAMIC_MAX     0.92f
+#endif
+
 /*
  * ШКАЛА ПОРОГОВ — ПРОЦЕНТЫ вероятности (0..100), одна на все три опции и на
  * слайдер NVS: `45` означает «prob ≥ 0.45», `90` — «prob ≥ 0.90». В сравнение
@@ -125,6 +153,89 @@ static_assert(Wake::kMelBins == WAKE_MODEL_MELS, "mel-бинов модели н
 static_assert(Wake::kFftPoints == 512, "FFT модели рассчитана на 512 точек");
 
 }  // namespace
+
+const char *wake_decision_mode_name(WakeDecisionMode mode)
+{
+    switch (mode) {
+    case WAKE_DECISION_HARD_CASCADE:   return "cascade";
+    case WAKE_DECISION_ADDITIVE:       return "additive";
+    case WAKE_DECISION_MULTIPLICATIVE: return "mult";
+    case WAKE_DECISION_MARGIN_RATIO:   return "margin";
+    case WAKE_DECISION_DYNAMIC:        return "dynamic";
+    default:                           return "unknown";
+    }
+}
+
+bool EvaluateDecision(float p1, float p2, const WakeDecisionConfig &cfg, float *out_score)
+{
+    switch (cfg.mode) {
+    case WAKE_DECISION_HARD_CASCADE: {
+        if (out_score) {
+            *out_score = p2;
+        }
+        return (p1 >= cfg.th_l1_nom && p2 >= cfg.th_l2_nom);
+    }
+    case WAKE_DECISION_ADDITIVE: {
+        float score = p1 + p2;
+        if (out_score) {
+            *out_score = score;
+        }
+        if (p2 < cfg.th_l2_floor) {
+            return false;
+        }
+        return (score >= cfg.combo_threshold);
+    }
+    case WAKE_DECISION_MULTIPLICATIVE: {
+        float score = p1 * p2;
+        if (out_score) {
+            *out_score = score;
+        }
+        if (p2 < cfg.th_l2_floor) {
+            return false;
+        }
+        return (score >= cfg.combo_threshold);
+    }
+    case WAKE_DECISION_MARGIN_RATIO: {
+        float r1 = (cfg.th_l1_nom > 0.0f) ? (p1 / cfg.th_l1_nom) : 0.0f;
+        float r2 = (cfg.th_l2_nom > 0.0f) ? (p2 / cfg.th_l2_nom) : 0.0f;
+        float score = r1 * r2;
+        if (out_score) {
+            *out_score = score;
+        }
+        if (p2 < cfg.th_l2_floor) {
+            return false;
+        }
+        return (score >= cfg.combo_threshold);
+    }
+    case WAKE_DECISION_DYNAMIC: {
+        if (p1 < cfg.th_l1_invoke) {
+            if (out_score) {
+                *out_score = cfg.dynamic_max;
+            }
+            return false;
+        }
+        float dyn_th = cfg.th_l2_nom - cfg.dynamic_k * (p1 - cfg.th_l1_invoke);
+        if (dyn_th < cfg.dynamic_min) {
+            dyn_th = cfg.dynamic_min;
+        }
+        if (dyn_th > cfg.dynamic_max) {
+            dyn_th = cfg.dynamic_max;
+        }
+        if (out_score) {
+            *out_score = dyn_th;
+        }
+        if (p2 < cfg.th_l2_floor) {
+            return false;
+        }
+        return (p2 >= dyn_th);
+    }
+    default:
+        if (out_score) {
+            *out_score = 0.0f;
+        }
+        return false;
+    }
+}
 
 Wake::Wake(Config &config, Http &http) : m_config(config), m_http(http) {}
 
@@ -330,12 +441,48 @@ esp_err_t Wake::init()
      * (L1 — только Kconfig, L2 — с учётом слайдера NVS). Порог L2 печатаем
      * уже масштабированным: по логу видно, что реально действует. */
     const uint8_t l2_pct = l2_threshold_percent(m_config.wake_threshold());
+
+    m_decision_cfg.mode = (WakeDecisionMode)WAKE_CONFIG_DECISION_MODE;
+    m_decision_cfg.th_l1_invoke = WAKE_CONFIG_TH_L1_INVOKE;
+    m_decision_cfg.th_l1_nom = (float)CONFIG_KOUKI_WAKE_L1_THRESHOLD / 100.0f;
+    m_decision_cfg.th_l2_floor = WAKE_CONFIG_TH_L2_FLOOR;
+    m_decision_cfg.th_l2_nom = (float)l2_pct / 100.0f;
+    m_decision_cfg.combo_threshold = WAKE_CONFIG_COMBO_THRESHOLD;
+    m_decision_cfg.dynamic_k = WAKE_CONFIG_DYNAMIC_K;
+    m_decision_cfg.dynamic_min = WAKE_CONFIG_DYNAMIC_MIN;
+    m_decision_cfg.dynamic_max = WAKE_CONFIG_DYNAMIC_MAX;
+
+    const uint8_t nvs_mode = m_config.wake_mode_nvs();
+    if (nvs_mode <= 4) {
+        m_decision_cfg.mode = (WakeDecisionMode)nvs_mode;
+    } else if (nvs_mode != 255) {
+        ESP_LOGW(TAG, "некорректный wake_mode в NVS (%u), откат на auto", (unsigned)nvs_mode);
+    }
+
+    const uint8_t nvs_combo = m_config.wake_combo_th_nvs();
+    if (nvs_combo >= 10 && nvs_combo <= 95) {
+        if (m_decision_cfg.mode == WAKE_DECISION_ADDITIVE || m_decision_cfg.mode == WAKE_DECISION_MARGIN_RATIO) {
+            m_decision_cfg.combo_threshold = (float)nvs_combo * 2.0f / 100.0f;
+        } else {
+            m_decision_cfg.combo_threshold = (float)nvs_combo / 100.0f;
+        }
+    }
+
+    const char *source_str = (nvs_mode == 255 || nvs_mode > 4) ? "auto" : "nvs";
+    const char *mode_full = (m_decision_cfg.mode == WAKE_DECISION_HARD_CASCADE) ? "cascade" :
+                            (m_decision_cfg.mode == WAKE_DECISION_ADDITIVE) ? "additive" :
+                            (m_decision_cfg.mode == WAKE_DECISION_MULTIPLICATIVE) ? "multiplicative" :
+                            (m_decision_cfg.mode == WAKE_DECISION_MARGIN_RATIO) ? "margin" :
+                            (m_decision_cfg.mode == WAKE_DECISION_DYNAMIC) ? "dynamic" : "unknown";
+
     unlock_state();
     ESP_LOGI(TAG, "детектор «эй гин» готов: два уровня INT8 (l1 %u байт, l2 %u байт), "
                   "пороги l1 %u%%, l2 %u%% (слайдер NVS %u%%), окно %d с",
              (unsigned)WAKE_L1_MODEL_LEN, (unsigned)WAKE_L2_MODEL_LEN,
              (unsigned)CONFIG_KOUKI_WAKE_L1_THRESHOLD, (unsigned)l2_pct,
              (unsigned)m_config.wake_threshold(), 1);
+    ESP_LOGI(TAG, "wake: режим %s -> %s (combo %.2f, floor %.2f)",
+             source_str, mode_full, (double)m_decision_cfg.combo_threshold, (double)m_decision_cfg.th_l2_floor);
 #else
     const uint8_t th = m_config.wake_threshold();
     unlock_state();
@@ -550,6 +697,8 @@ bool Wake::feed(const int16_t *pcm, int samples)
      * L1 берётся только из Kconfig: второго слайдера в UI нет. */
     const uint8_t l2_nvs = m_config.wake_threshold();
     const float l2_threshold = (float)l2_threshold_percent(l2_nvs) / 100.0f;
+    m_decision_cfg.th_l1_nom = l1_threshold;
+    m_decision_cfg.th_l2_nom = l2_threshold;
 #else
     const float threshold = (float)m_config.wake_threshold() / 100.0f;
 #endif
@@ -649,7 +798,10 @@ bool Wake::feed(const int16_t *pcm, int samples)
                 }
 #endif
 
-                if (l1_prob < l1_threshold) {
+                const float invoke_th = (m_decision_cfg.mode == WAKE_DECISION_HARD_CASCADE)
+                                            ? m_decision_cfg.th_l1_nom
+                                            : m_decision_cfg.th_l1_invoke;
+                if (l1_prob < invoke_th) {
                     m_consecutive_hits = 0;
                     continue;
                 }
@@ -668,11 +820,20 @@ bool Wake::feed(const int16_t *pcm, int samples)
                     l2_prob = m_host_l2_prob;
                 }
 #endif
-                if (l2_prob >= l2_threshold) {
+                float score = 0.0f;
+                const bool decision = EvaluateDecision(l1_prob, l2_prob, m_decision_cfg, &score);
+
+                if (decision) {
                     m_consecutive_hits = 0;
                     reset_locked();
                     if (esp_timer_get_time() >= m_mute_until_us.load(std::memory_order_acquire)) {
-                        ESP_LOGI(TAG, "wake подтверждён (l1=%.2f, l2=%.2f)", (double)l1_prob, (double)l2_prob);
+                        if (m_decision_cfg.mode == WAKE_DECISION_HARD_CASCADE) {
+                            ESP_LOGI(TAG, "wake подтверждён (l1=%.2f, l2=%.2f)", (double)l1_prob, (double)l2_prob);
+                        } else {
+                            ESP_LOGI(TAG, "wake подтверждён (mode=%s, l1=%.2f, l2=%.2f, score=%.3f)",
+                                     wake_decision_mode_name(m_decision_cfg.mode),
+                                     (double)l1_prob, (double)l2_prob, (double)score);
+                        }
                         detected = true;
                     }
                 } else {
@@ -680,7 +841,13 @@ bool Wake::feed(const int16_t *pcm, int samples)
                      * Preroll НЕ чистим — станция продолжает слушать, и начало
                      * следующей фразы не должно пропасть. */
                     m_consecutive_hits = 0;
-                    ESP_LOGI(TAG, "судья отклонил кандидата (l1=%.2f, l2=%.2f)", (double)l1_prob, (double)l2_prob);
+                    if (m_decision_cfg.mode == WAKE_DECISION_HARD_CASCADE) {
+                        ESP_LOGI(TAG, "судья отклонил кандидата (l1=%.2f, l2=%.2f)", (double)l1_prob, (double)l2_prob);
+                    } else {
+                        ESP_LOGI(TAG, "судья отклонил кандидата (mode=%s, l1=%.2f, l2=%.2f, score=%.3f)",
+                                 wake_decision_mode_name(m_decision_cfg.mode),
+                                 (double)l1_prob, (double)l2_prob, (double)score);
+                    }
                 }
 #else
                 float prob = wake_model_ey_gin_infer(m_norm_spec, m_infer_arena);
@@ -786,6 +953,28 @@ void kouki_wake_preroll_clear(void)
 bool kouki_wake_feed(const int16_t *pcm, int samples)
 {
     return kouki::wake().feed(pcm, samples);
+}
+
+void kouki_wake_print_mode_diag(void)
+{
+    const kouki::WakeDecisionConfig &cfg = kouki::wake().decision_config();
+    const uint8_t nvs_mode = kouki::config().wake_mode_nvs();
+    const uint8_t nvs_combo = kouki::config().wake_combo_th_nvs();
+    const char *eff_name = kouki::wake_decision_mode_name(cfg.mode);
+
+    if (nvs_mode == 255) {
+        printf("wake_mode: auto -> %s\n", eff_name);
+    } else {
+        printf("wake_mode: %s (NVS)\n", eff_name);
+    }
+
+    if (nvs_combo != 0) {
+        printf("wake_combo_th: %u (NVS)\n", (unsigned)nvs_combo);
+    } else {
+        printf("wake_combo_th: %u\n", (unsigned)(cfg.combo_threshold * 100.0f + 0.5f));
+    }
+
+    printf("wake_floor: %u\n", (unsigned)(cfg.th_l2_floor * 100.0f + 0.5f));
 }
 
 }  // extern "C"

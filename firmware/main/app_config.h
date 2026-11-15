@@ -29,6 +29,22 @@ extern "C" {
 #define KOUKI_CONFIG_MIN_WAKE_THRESHOLD     10
 #define KOUKI_CONFIG_MAX_WAKE_THRESHOLD     95
 
+#define KOUKI_CONFIG_DEFAULT_WAKE_MODE      255
+#define KOUKI_CONFIG_DEFAULT_WAKE_COMBO_TH  0
+#define KOUKI_CONFIG_MIN_WAKE_COMBO_TH      10
+#define KOUKI_CONFIG_MAX_WAKE_COMBO_TH      95
+
+#ifndef WAKE_DECISION_MODE_T_DEFINED
+#define WAKE_DECISION_MODE_T_DEFINED
+typedef enum {
+    WAKE_DECISION_HARD_CASCADE   = 0,
+    WAKE_DECISION_ADDITIVE       = 1,
+    WAKE_DECISION_MULTIPLICATIVE = 2,
+    WAKE_DECISION_MARGIN_RATIO   = 3,
+    WAKE_DECISION_DYNAMIC        = 4
+} wake_decision_mode_t;
+#endif
+
 typedef struct {
     uint8_t cfg_ver;
     char wifi_ssid[KOUKI_CONFIG_MAX_SSID_LEN + 1];
@@ -41,6 +57,8 @@ typedef struct {
     bool     silent;
     bool     wake_en;
     uint8_t  wake_th;
+    uint8_t  wake_mode;
+    uint8_t  wake_combo_th;
 } kouki_config_t;
 
 /* Включен ли режим тишины (без воспроизведения речи). */
@@ -75,11 +93,15 @@ const char *kouki_config_get_ca_pem(void);
 const char *kouki_config_get_effective_ca_pem(void);
 uint32_t kouki_config_get_ota_interval_s(void);
 
-/* Wake-word настройки (T17/T24) */
+/* Wake-word настройки (T17/T24/T129) */
 bool kouki_config_get_wake_enabled(void);
 esp_err_t kouki_config_set_wake_enabled(bool enabled);
 uint8_t kouki_config_get_wake_threshold(void);
 esp_err_t kouki_config_set_wake_threshold(uint8_t threshold);
+uint8_t kouki_config_get_wake_mode(void);
+esp_err_t kouki_config_set_wake_mode(uint8_t mode);
+uint8_t kouki_config_get_wake_combo_threshold(void);
+esp_err_t kouki_config_set_wake_combo_threshold(uint8_t threshold);
 
 /* Сеттеры / валидаторы */
 esp_err_t kouki_config_set_wifi(const char *ssid, const char *pass);

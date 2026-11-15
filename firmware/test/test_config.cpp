@@ -507,6 +507,61 @@ void test_embedded_cert_matches_file()
                 "стендовая копия CA побайтно равна firmware/main/certs/kouki-local-root.pem");
 }
 
+void test_wake_mode_and_combo_th()
+{
+    std::cout << "[TEST] 15. wake_mode и wake_combo_th: диапазоны, дефолты, NVS..." << std::endl;
+
+    reset_module();
+    TEST_ASSERT(kouki_config_get_wake_mode() == 255, "wake_mode по умолчанию 255 (auto)");
+    TEST_ASSERT(kouki_config_get_wake_combo_threshold() == 0, "wake_combo_th по умолчанию 0 (auto)");
+
+    // Валидация режимов 0..4 и 255
+    TEST_ASSERT(kouki_config_set_wake_mode(0) == ESP_OK, "mode 0 (cascade)");
+    TEST_ASSERT(kouki_config_get_wake_mode() == 0, "mode 0 читается");
+    TEST_ASSERT(kouki_config_set_wake_mode(2) == ESP_OK, "mode 2 (mult)");
+    TEST_ASSERT(kouki_config_get_wake_mode() == 2, "mode 2 читается");
+    TEST_ASSERT(kouki_config_set_wake_mode(4) == ESP_OK, "mode 4 (dynamic)");
+    TEST_ASSERT(kouki_config_get_wake_mode() == 4, "mode 4 читается");
+    TEST_ASSERT(kouki_config_set_wake_mode(255) == ESP_OK, "mode 255 (auto)");
+    TEST_ASSERT(kouki_config_get_wake_mode() == 255, "mode 255 читается");
+    TEST_ASSERT(kouki_config_set_wake_mode(5) == ESP_ERR_INVALID_ARG, "mode 5 отклонён");
+    TEST_ASSERT(kouki_config_set_wake_mode(254) == ESP_ERR_INVALID_ARG, "mode 254 отклонён");
+
+    // Валидация combo_th: 0 и 10..95
+    TEST_ASSERT(kouki_config_set_wake_combo_threshold(0) == ESP_OK, "combo_th 0 принят");
+    TEST_ASSERT(kouki_config_get_wake_combo_threshold() == 0, "combo_th 0 читается");
+    TEST_ASSERT(kouki_config_set_wake_combo_threshold(55) == ESP_OK, "combo_th 55 принят");
+    TEST_ASSERT(kouki_config_get_wake_combo_threshold() == 55, "combo_th 55 читается");
+    TEST_ASSERT(kouki_config_set_wake_combo_threshold(10) == ESP_OK, "combo_th 10 принят");
+    TEST_ASSERT(kouki_config_set_wake_combo_threshold(95) == ESP_OK, "combo_th 95 принят");
+    TEST_ASSERT(kouki_config_set_wake_combo_threshold(9) == ESP_ERR_INVALID_ARG, "combo_th 9 отклонён");
+    TEST_ASSERT(kouki_config_set_wake_combo_threshold(96) == ESP_ERR_INVALID_ARG, "combo_th 96 отклонён");
+
+    // Сохранение в NVS
+    reset_module();
+    TEST_ASSERT(kouki_config_set_wifi("kouki-home", "pass") == ESP_OK, "set_wifi");
+    TEST_ASSERT(kouki_config_set_url("http://192.168.1.20:5300") == ESP_OK, "set_url");
+    TEST_ASSERT(kouki_config_set_token("0123456789abcdef") == ESP_OK, "set_token");
+    kouki_config_set_wake_mode(2);
+    kouki_config_set_wake_combo_threshold(55);
+    TEST_ASSERT(kouki_config_save() == ESP_OK, "save c mode и combo");
+    uint8_t stored_mode = 0, stored_combo = 0;
+    TEST_ASSERT(nvs_mock_get_u8(kNs, "wake_mode", &stored_mode) && stored_mode == 2, "wake_mode в NVS");
+    TEST_ASSERT(nvs_mock_get_u8(kNs, "wake_combo_th", &stored_combo) && stored_combo == 55, "wake_combo_th в NVS");
+
+    // Переинициализация из NVS
+    kouki_config_init();
+    TEST_ASSERT(kouki_config_get_wake_mode() == 2, "wake_mode перечитан из NVS");
+    TEST_ASSERT(kouki_config_get_wake_combo_threshold() == 55, "wake_combo_th перечитан из NVS");
+
+    // Сброс в 255 и 0 удаляет ключи
+    kouki_config_set_wake_mode(255);
+    kouki_config_set_wake_combo_threshold(0);
+    TEST_ASSERT(kouki_config_save() == ESP_OK, "save с 255 и 0");
+    TEST_ASSERT(!nvs_mock_has_key(kNs, "wake_mode"), "ключ wake_mode удалён при 255");
+    TEST_ASSERT(!nvs_mock_has_key(kNs, "wake_combo_th"), "ключ wake_combo_th удалён при 0");
+}
+
 }  // namespace
 
 int main()
@@ -529,6 +584,7 @@ int main()
     test_init_open_error();
     test_facade_and_instance_share_state();
     test_embedded_cert_matches_file();
+    test_wake_mode_and_combo_th();
 
     std::cout << "========================================" << std::endl;
     std::cout << "ИТОГО: " << g_checks_passed << "/" << g_checks_run

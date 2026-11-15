@@ -10,6 +10,7 @@
 #include "app_history.h"
 #include "app_ui.h"
 #include "app_voice.h"
+#include "app_wake.h"
 #include "app_wifi.hpp"
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
@@ -381,8 +382,10 @@ void Setup::handle_console_command(const char *cmd)
             printf("Ошибка: нет памяти\n");
         }
         kouki_voice_print_state();
+        kouki_wake_print_mode_diag();
     } else if (strcmp(cmd, "state") == 0) {
         kouki_voice_print_state();
+        kouki_wake_print_mode_diag();
     } else if (strcmp(cmd, "help") == 0) {
         printf("\nКоманды консоли:\n"
                "  set_wifi <ssid> [pass]  — задать Wi-Fi (SSID и опциональный пароль)\n"
@@ -392,6 +395,8 @@ void Setup::handle_console_command(const char *cmd)
                "  set_silent <0|1>        — включить/выключить режим тишины (без голоса)\n"
                "  set_wake <0|1>          — включить/выключить wake-word «эй гин»\n"
                "  set_wake_th <10..95>    — порог срабатывания wake-word (по умолч. 75)\n"
+               "  set_wake_mode <cascade|additive|mult|margin|dynamic|auto> — режим wake-word\n"
+               "  set_wake_combo_th <10..95> — комбо-порог wake-word в %%\n"
                "  show                    — показать текущие настройки (секреты скрыты ***)\n"
                "  state                   — показать статус голосового автомата (FSM)\n"
                "  save                    — сохранить настройки в NVS\n"
@@ -487,6 +492,47 @@ void Setup::handle_console_command(const char *cmd)
                    KOUKI_CONFIG_MAX_WAKE_THRESHOLD,
                    KOUKI_CONFIG_DEFAULT_WAKE_THRESHOLD);
         }
+    } else if (strncmp(cmd, "set_wake_mode ", 14) == 0) {
+        const char *arg = cmd + 14;
+        while (*arg == ' ') arg++;
+        uint8_t mode_val = 255;
+        bool valid = true;
+        if (strcmp(arg, "auto") == 0) {
+            mode_val = 255;
+        } else if (strcmp(arg, "cascade") == 0) {
+            mode_val = WAKE_DECISION_HARD_CASCADE;
+        } else if (strcmp(arg, "additive") == 0) {
+            mode_val = WAKE_DECISION_ADDITIVE;
+        } else if (strcmp(arg, "mult") == 0) {
+            mode_val = WAKE_DECISION_MULTIPLICATIVE;
+        } else if (strcmp(arg, "margin") == 0) {
+            mode_val = WAKE_DECISION_MARGIN_RATIO;
+        } else if (strcmp(arg, "dynamic") == 0) {
+            mode_val = WAKE_DECISION_DYNAMIC;
+        } else {
+            valid = false;
+        }
+
+        if (valid) {
+            m_config.set_wake_mode_nvs(mode_val);
+            printf("OK (режим wake-word: %s, выполните 'save' для сохранения в NVS)\n", arg);
+        } else {
+            printf("Ошибка: допустимые режимы: cascade, additive, mult, margin, dynamic, auto\n");
+        }
+    } else if (strncmp(cmd, "set_wake_combo_th ", 18) == 0) {
+        const char *arg = cmd + 18;
+        while (*arg == ' ') arg++;
+        int th = atoi(arg);
+        if (th >= KOUKI_CONFIG_MIN_WAKE_COMBO_TH && th <= KOUKI_CONFIG_MAX_WAKE_COMBO_TH) {
+            m_config.set_wake_combo_th_nvs((uint8_t)th);
+            printf("OK (порог комбо wake-word: %d%%, выполните 'save' для сохранения в NVS)\n", th);
+            if (m_config.wake_mode_nvs() == 0) {
+                printf("порог комбо задан, но режим cascade\n");
+            }
+        } else {
+            printf("Ошибка: порог комбо должен быть от %d до %d%%\n",
+                   KOUKI_CONFIG_MIN_WAKE_COMBO_TH, KOUKI_CONFIG_MAX_WAKE_COMBO_TH);
+        }
     } else if (strcmp(cmd, "save") == 0) {
         esp_err_t err = m_config.save();
         if (err == ESP_OK) {
@@ -512,6 +558,7 @@ void Setup::handle_console_command(const char *cmd)
         printf("Свободная память кучи: %u байт, PSRAM: %u байт\n",
                (unsigned)esp_get_free_heap_size(),
                (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        kouki_wake_print_mode_diag();
     } else if (strcmp(cmd, "reboot") == 0) {
         printf("Перезагрузка…\n");
         vTaskDelay(pdMS_TO_TICKS(100));
