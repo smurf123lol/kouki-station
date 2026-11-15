@@ -522,9 +522,11 @@ void test_wake_mode_and_combo_th()
     TEST_ASSERT(kouki_config_get_wake_mode() == 2, "mode 2 читается");
     TEST_ASSERT(kouki_config_set_wake_mode(4) == ESP_OK, "mode 4 (dynamic)");
     TEST_ASSERT(kouki_config_get_wake_mode() == 4, "mode 4 читается");
+    TEST_ASSERT(kouki_config_set_wake_mode(5) == ESP_OK, "mode 5 (logit_bonus)");
+    TEST_ASSERT(kouki_config_get_wake_mode() == 5, "mode 5 читается");
     TEST_ASSERT(kouki_config_set_wake_mode(255) == ESP_OK, "mode 255 (auto)");
     TEST_ASSERT(kouki_config_get_wake_mode() == 255, "mode 255 читается");
-    TEST_ASSERT(kouki_config_set_wake_mode(5) == ESP_ERR_INVALID_ARG, "mode 5 отклонён");
+    TEST_ASSERT(kouki_config_set_wake_mode(6) == ESP_ERR_INVALID_ARG, "mode 6 отклонён");
     TEST_ASSERT(kouki_config_set_wake_mode(254) == ESP_ERR_INVALID_ARG, "mode 254 отклонён");
 
     // Валидация combo_th: 0 и 10..95

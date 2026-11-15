@@ -24,7 +24,8 @@ typedef enum {
     WAKE_DECISION_ADDITIVE       = 1,
     WAKE_DECISION_MULTIPLICATIVE = 2,
     WAKE_DECISION_MARGIN_RATIO   = 3,
-    WAKE_DECISION_DYNAMIC        = 4
+    WAKE_DECISION_DYNAMIC        = 4,
+    WAKE_DECISION_LOGIT_BONUS    = 5
 } wake_decision_mode_t;
 #endif
 
@@ -54,6 +55,15 @@ typedef enum {
 #endif
 #ifndef WAKE_CONFIG_DYNAMIC_MAX
 #define WAKE_CONFIG_DYNAMIC_MAX    0.92f
+#endif
+#ifndef WAKE_CONFIG_TAU1
+#define WAKE_CONFIG_TAU1           -0.62f  /* logit(0.35) */
+#endif
+#ifndef WAKE_CONFIG_TAU2
+#define WAKE_CONFIG_TAU2           1.386f  /* logit(0.80) */
+#endif
+#ifndef WAKE_CONFIG_ALPHA
+#define WAKE_CONFIG_ALPHA          0.30f
 #endif
 
 #define WAKE_L2_MODEL_LEN        11616

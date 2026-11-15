@@ -78,7 +78,9 @@ constexpr float kStandL1Threshold = 45.0f / 100.0f;
  */
 int samples_for_steps(int steps)
 {
-    return 1600 * (steps + 2);
+    /* В двухуровневом режиме multi-offset L2 ожидает +3 кадра (3*160 сэмплов)
+     * для захвата будущего контекста перед запуском L2. */
+    return 1600 * (steps + 2) + (kJudge ? 3 * 160 : 0);
 }
 
 /** Каталог репозитория от __FILE__ (firmware/test/test_wake.cpp). */
@@ -993,6 +995,27 @@ static void test_decision_truth_table()
         kouki::EvaluateDecision(0.20f, 0.93f, base_cfg, &s);
         CHECK(s >= 0.919f && s <= 0.921f, "dynamic clamp to max 0.92");
     }
+
+    // 6. LOGIT_BONUS (floor 0.65, tau1 0.0, tau2 1.386, alpha 0.40)
+    {
+        base_cfg.mode = WAKE_DECISION_LOGIT_BONUS;
+        base_cfg.th_l2_floor = 0.65f;
+        base_cfg.tau1 = 0.0f;       // logit(0.5) = 0
+        base_cfg.tau2 = 1.386f;     // logit(0.8) ~ 1.3863
+        base_cfg.alpha = 0.40f;
+        float s = 0.0f;
+
+        // p2 < floor (0.60 < 0.65) -> отказ независимо от p1
+        CHECK(kouki::EvaluateDecision(0.99f, 0.60f, base_cfg, &s) == false, "logit_bonus floor 0.65 отсекает p2=0.60");
+
+        // p1 ниже tau1: p1=0.40 -> z1 = log(0.4/0.6) = -0.405 < 0.0 -> бонус 0 -> s_logit = z2
+        // p2=0.75 -> z2 = log(0.75/0.25) = 1.0986 < 1.386 -> false
+        CHECK(kouki::EvaluateDecision(0.40f, 0.75f, base_cfg, &s) == false, "logit_bonus без бонуса при p1 < tau1");
+
+        // С бонусом: p1=0.85 -> z1=1.7346, excess=1.7346
+        // p2=0.75 -> z2=1.0986, s_logit = 1.0986 + 0.4 * 1.7346 = 1.792 >= 1.386 -> true!
+        CHECK(kouki::EvaluateDecision(0.85f, 0.75f, base_cfg, &s) == true, "logit_bonus срабатывает с бонусом");
+    }
 }
 
 static void test_decision_modes_feed()
@@ -1077,6 +1100,35 @@ static void test_decision_modes_feed()
         CHECK(kouki_test_log_contains("судья отклонил кандидата (l1=0.80, l2=0.60)"),
               "cascade лог отклонения без префикса mode=");
     }
+
+    // 4. LOGIT_BONUS: L1=0.85, L2=0.75 -> z1=1.735, z2=1.099, s_logit=1.792 -> score~0.857 -> хит
+    {
+        kouki::WakeDecisionConfig cfg = kouki::wake().decision_config();
+        cfg.mode = WAKE_DECISION_LOGIT_BONUS;
+        cfg.th_l1_invoke = 0.35f;
+        cfg.th_l2_floor = 0.65f;
+        cfg.tau1 = 0.0f;
+        cfg.tau2 = 1.386f;
+        cfg.alpha = 0.40f;
+        kouki::wake().host_set_decision_config(cfg);
+
+        wake_mock_advance_us(1000 * 1000);
+        kouki_wake_reset();
+        kouki::wake().host_set_judge_mock(true, 0.85f, 0.75f);
+        kouki_test_log_clear();
+        const std::vector<int16_t> pcm = make_loud(samples_for_steps(2), 3000);
+        CHECK(feed_chunks(pcm) == 1, "logit_bonus хит");
+        CHECK(kouki_test_log_contains("wake подтверждён (mode=logit_bonus, l1=0.85, l2=0.75,"),
+              "лог подтверждения logit_bonus");
+
+        wake_mock_advance_us(1000 * 1000);
+        kouki_wake_reset();
+        kouki::wake().host_set_judge_mock(true, 0.40f, 0.75f);
+        kouki_test_log_clear();
+        CHECK(feed_chunks(pcm) == 0, "logit_bonus отказ без бонуса");
+        CHECK(kouki_test_log_contains("судья отклонил кандидата (mode=logit_bonus, l1=0.40, l2=0.75,"),
+              "лог отклонения logit_bonus");
+    }
 }
 
 static void test_nvs_mode_fallback()
@@ -1104,6 +1156,16 @@ static void test_nvs_mode_fallback()
         CHECK(kouki::wake().decision_config().mode == WAKE_DECISION_MULTIPLICATIVE, "эффективная мода = mult");
     }
 
+    // NVS 5 -> logit_bonus
+    {
+        reset_all(true, 65, 5, 55);
+        kouki_test_log_clear();
+        CHECK(kouki_wake_init() == ESP_OK, "init -> ESP_OK");
+        CHECK(kouki_test_log_contains("wake: режим nvs -> logit_bonus"),
+              "NVS 5 даёт режим logit_bonus");
+        CHECK(kouki::wake().decision_config().mode == WAKE_DECISION_LOGIT_BONUS, "эффективная мода = logit_bonus");
+    }
+
     // NVS мусор 99 -> warning и fallback на auto
     {
         reset_all(true, 65);
@@ -1115,6 +1177,31 @@ static void test_nvs_mode_fallback()
               "мусорный wake_mode логирует warning");
         CHECK(kouki_test_log_contains("wake: режим auto -> "), "откат на auto в логе");
     }
+}
+
+static void test_l1_smoothing_and_multi_offset()
+{
+    std::printf("[TEST] 28. T130: сглаживание L1 (2 из 3) и multi-offset L2 (3 прогона)...\n");
+    if (!kJudge) {
+        return;
+    }
+    reset_all();
+    CHECK(kouki_wake_init() == ESP_OK, "init -> ESP_OK");
+    wake_mock_advance_us(10500 * 1000);
+    kouki_wake_reset();
+
+    // 1. Одиночный импульс L1 не триггерит L2
+    kouki::wake().host_set_judge_mock(true, 0.80f, 0.95f);
+    CHECK(feed_chunks(make_loud(samples_for_steps(1), 3000)) == 0, "1 импульс L1 не вызывает L2");
+    CHECK(kouki::wake().host_judge_l2_calls() == 0, "L2 не вызывался");
+
+    // 2. Два импульса L1 взводят L2, и multi-offset выполняет ровно 3 прогона L2 (-3, 0, +3)
+    wake_mock_advance_us(1000 * 1000);
+    kouki_wake_reset();
+    kouki::wake().host_set_judge_mock(true, 0.80f, 0.95f);
+    CHECK(feed_chunks(make_loud(samples_for_steps(2), 3000)) == 1, "2 импульса -> хит L2");
+    CHECK(kouki::wake().host_judge_l2_calls() == 1, "вызов L2 ровно один раз");
+    CHECK(kouki::wake().host_judge_l2_runs() == 3, "multi-offset L2 выполнил 3 прогона");
 }
 
 // --------------------------------------------------- ASR-подтверждение ------
@@ -1347,6 +1434,7 @@ int main()
     test_judge_reduce_to_l1();
     test_decision_modes_feed();
     test_nvs_mode_fallback();
+    test_l1_smoothing_and_multi_offset();
 
     std::printf("=== Wake (%s): %d проверок PASS ===\n", kJudge ? "два уровня" : "один уровень", g_checks);
     return 0;

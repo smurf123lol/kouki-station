@@ -395,7 +395,7 @@ void Setup::handle_console_command(const char *cmd)
                "  set_silent <0|1>        — включить/выключить режим тишины (без голоса)\n"
                "  set_wake <0|1>          — включить/выключить wake-word «эй гин»\n"
                "  set_wake_th <10..95>    — порог срабатывания wake-word (по умолч. 75)\n"
-               "  set_wake_mode <cascade|additive|mult|margin|dynamic|auto> — режим wake-word\n"
+               "  set_wake_mode <cascade|additive|mult|margin|dynamic|logit_bonus|auto> — режим wake-word\n"
                "  set_wake_combo_th <10..95> — комбо-порог wake-word в %%\n"
                "  show                    — показать текущие настройки (секреты скрыты ***)\n"
                "  state                   — показать статус голосового автомата (FSM)\n"
@@ -509,6 +509,8 @@ void Setup::handle_console_command(const char *cmd)
             mode_val = WAKE_DECISION_MARGIN_RATIO;
         } else if (strcmp(arg, "dynamic") == 0) {
             mode_val = WAKE_DECISION_DYNAMIC;
+        } else if (strcmp(arg, "logit_bonus") == 0) {
+            mode_val = WAKE_DECISION_LOGIT_BONUS;
         } else {
             valid = false;
         }
@@ -517,7 +519,7 @@ void Setup::handle_console_command(const char *cmd)
             m_config.set_wake_mode_nvs(mode_val);
             printf("OK (режим wake-word: %s, выполните 'save' для сохранения в NVS)\n", arg);
         } else {
-            printf("Ошибка: допустимые режимы: cascade, additive, mult, margin, dynamic, auto\n");
+            printf("Ошибка: допустимые режимы: cascade, additive, mult, margin, dynamic, logit_bonus, auto\n");
         }
     } else if (strncmp(cmd, "set_wake_combo_th ", 18) == 0) {
         const char *arg = cmd + 18;
