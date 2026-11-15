@@ -1132,7 +1132,7 @@ def mine_hard_negatives(model_l1, ws, th_hard=TH_HARD_DEFAULT, neg_cap=None, rng
                   "th_hard": float(th_hard), "isolate_l2": False}
 
 
-def error_repeat_idx(ws, p, labels, th, repeat, only_gate=True):
+def error_repeat_idx(ws, p, labels, th, repeat, only_gate=True, include_pos=True):
     """Индексы окон, на которых модель ОШИБАЕТСЯ, повторённые `repeat` раз.
 
     Ошибка здесь — негатив (`labels == 0`), на котором модель дала скор выше
@@ -1151,7 +1151,7 @@ def error_repeat_idx(ws, p, labels, th, repeat, only_gate=True):
     labels = np.asarray(labels, dtype=np.float32)
     gate = ws.gate_mask() if only_gate else np.ones(len(ws), dtype=bool)
     wrong_neg = (labels == 0.0) & (p >= th) & gate
-    wrong_pos = (labels == 1.0) & (p < 0.50)
+    wrong_pos = ((labels == 1.0) & (p < 0.50)) if include_pos else np.zeros(len(ws), dtype=bool)
     cand = np.where(wrong_neg | wrong_pos)[0].astype(np.int64)
     if repeat <= 1 or len(cand) == 0:
         info = {"pass": int(len(cand)), "repeated": 0, "copies": 0,
@@ -1180,7 +1180,8 @@ def train_with_error_repeat(arch, ws, th_err, repeat, epochs, seed, verbose=True
     probe, _ = train_model(arch, ws, epochs, seed, verbose=False, **kw)
     labels = ws.y_l1 if arch["name"] == "l1" else ws.y
     p = predict(probe, ws.X_l1 if arch["name"] == "l1" else ws.X_l2)
-    extra, info = error_repeat_idx(ws, p, labels, th_err, repeat)
+    include_pos = (arch['name'] != 'l1')
+    extra, info = error_repeat_idx(ws, p, labels, th_err, repeat, include_pos=include_pos)
     if len(extra) == 0:
         info["train_rows_before"] = len(ws)
         info["train_rows_after"] = len(ws)
@@ -2277,6 +2278,96 @@ def _op_dict(best, target_recall_l1, target_recall_e2e, target_fp_per_hour,
 # Отчёт
 # ---------------------------------------------------------------------------
 
+
+def compute_combo_metrics(ws_val, streams_bg, op, model_l1, model_l2):
+    """Вычисляет комбо-метрики для отчета (T129 Preview)."""
+    if ws_val is None or len(ws_val) == 0:
+        return {}
+    th1 = op["th_l1"]
+    th2 = op["th_l2"] if op.get("th_l2") is not None else 0.80
+    p1_val = predict(model_l1, ws_val.X_l1)
+    p2_val = predict(model_l2, ws_val.X_l2)
+    y_val = ws_val.y == 1.0
+    hit1_val = p1_val >= th1
+
+    bg_candidates = []
+    bg_seconds = 0.0
+    if streams_bg:
+        for s in streams_bg:
+            bg_seconds += s.seconds
+            streak = 0
+            for i in range(len(s.p1)):
+                if s.p1[i] >= th1:
+                    streak += 1
+                    if streak >= CONSECUTIVE_HITS:
+                        streak = 0
+                        p1_val_i = float(s.p1[i])
+                        p2_val_i = float(s.p2[i])
+                        bg_candidates.append((p1_val_i, p2_val_i))
+                else:
+                    streak = 0
+    bg_hours = max(bg_seconds / 3600.0, 1e-9)
+
+    rules_def = [
+        ("Базовый каскад", f"L2 >= {th2:.2f}", lambda p1, p2: p2 >= th2),
+        ("Аддитивный (1.35)", "L2 >= 0.70 & L1+L2 >= 1.35", lambda p1, p2: (p2 >= 0.70) and (p1 + p2 >= 1.35)),
+        ("Аддитивный (1.45)", "L2 >= 0.70 & L1+L2 >= 1.45", lambda p1, p2: (p2 >= 0.70) and (p1 + p2 >= 1.45)),
+        ("Мультипликативный (0.50)", "L2 >= 0.70 & L1*L2 >= 0.50", lambda p1, p2: (p2 >= 0.70) and (p1 * p2 >= 0.50)),
+        ("Мультипликативный (0.65)", "L2 >= 0.70 & L1*L2 >= 0.65", lambda p1, p2: (p2 >= 0.70) and (p1 * p2 >= 0.65)),
+        ("Запас порога (1.15)", "Margin(0.45, 0.80) >= 1.15", lambda p1, p2: (p2 >= 0.70) and ((p1/0.45)*(p2/0.80) >= 1.15)),
+    ]
+    rules_res = []
+    for rname, cond_str, fn in rules_def:
+        ok_val = hit1_val & np.array([fn(p1, p2) for p1, p2 in zip(p1_val, p2_val)])
+        rec = float(np.mean(ok_val[y_val])) if np.any(y_val) else 0.0
+        fpr = float(np.mean(ok_val[~y_val])) if np.any(~y_val) else 0.0
+        conf = sum(1 for p1, p2 in bg_candidates if fn(p1, p2))
+        rules_res.append({
+            "name": rname,
+            "cond": cond_str,
+            "recall": rec,
+            "fpr": fpr,
+            "confirmed": conf,
+            "fp_per_hour": conf / bg_hours if bg_hours > 0 else 0.0
+        })
+
+    stats = {}
+    pos_idx = np.where(y_val & hit1_val)[0]
+    if len(pos_idx):
+        p1_p = p1_val[pos_idx]
+        p2_p = p2_val[pos_idx]
+        stats["Позитивы (val)"] = {
+            "n": len(pos_idx),
+            "med_l1": float(np.median(p1_p)),
+            "med_l2": float(np.median(p2_p)),
+            "med_add": float(np.median(p1_p + p2_p)),
+            "med_mult": float(np.median(p1_p * p2_p)),
+        }
+    conf_mask = (~y_val) & (ws_val.y_l1 == 1.0) & hit1_val
+    conf_idx = np.where(conf_mask)[0]
+    if len(conf_idx):
+        p1_c = p1_val[conf_idx]
+        p2_c = p2_val[conf_idx]
+        stats["Конфузеры (val)"] = {
+            "n": len(conf_idx),
+            "med_l1": float(np.median(p1_c)),
+            "med_l2": float(np.median(p2_c)),
+            "med_add": float(np.median(p1_c + p2_c)),
+            "med_mult": float(np.median(p1_c * p2_c)),
+        }
+    if bg_candidates:
+        p1_b = np.array([b[0] for b in bg_candidates])
+        p2_b = np.array([b[1] for b in bg_candidates])
+        stats["Кандидаты фона"] = {
+            "n": len(bg_candidates),
+            "med_l1": float(np.median(p1_b)),
+            "med_l2": float(np.median(p2_b)),
+            "med_add": float(np.median(p1_b + p2_b)),
+            "med_mult": float(np.median(p1_b * p2_b)),
+        }
+    return {"rules": rules_res, "stats": stats}
+
+
 def pct(v):
     return "—" if v is None else f"{v * 100:.2f} %"
 
@@ -2503,6 +2594,25 @@ def build_report(ctx):
             f"{fmt_fp(row.get('fp_per_hour_station_day'))} | "
             f"{'да' if row['in_target'] else 'нет'} |")
     add("")
+
+    
+    combo = ctx.get("combo_metrics")
+    if combo and combo.get("rules"):
+        add("### 3.2. Дополнительные комбо-метрики (T129 Preview)\n")
+        add("Сравнение стратегий принятия решений на val и continuous held-out фоне (при кандидатах L1):\n")
+        add("| стратегия | условие | recall e2e (val) | FPR val | подтверждено (фон) | FP/час фон |\n"
+            "| --- | --- | --- | --- | --- | --- |")
+        for r in combo.get("rules", []):
+            add(f"| {r['name']} | `{r['cond']}` | {pct(r['recall'])} | {pct(r['fpr'])} | {r['confirmed']} | {fmt_fp(r['fp_per_hour'])} |")
+        add("")
+        stats = combo.get("stats", {})
+        if stats:
+            add("Распределение скоров на кандидатах L1:\n")
+            add("| группа | N | медиана L1 | медиана L2 | медиана L1+L2 | медиана L1*L2 |\n"
+                "| --- | --- | --- | --- | --- | --- |")
+            for grp, s in stats.items():
+                add(f"| {grp} | {s['n']} | {s['med_l1']:.3f} | {s['med_l2']:.3f} | {s['med_add']:.3f} | {s['med_mult']:.3f} |")
+        add("")
 
     add("## 4. Состав датасета\n")
     add("| класс | raw | augmented | station |\n| --- | --- | --- | --- |")
@@ -3541,6 +3651,8 @@ def main(argv=None):
           f"{long_raw_stats['windows_train']} (кап {args.long_raw_cap}, "
           f"отсеяно гейтом {long_raw_stats['gated_out_train']})")
 
+    combo_metrics = compute_combo_metrics(ws_val, streams_bg, op, model_l1, model_l2)
+
     ctx = {
         "stats": stats, "info": info, "op": op, "curve": curve,
         "items": items, "val_metrics": val_metrics, "holdout_metrics": hold_metrics,
@@ -3558,7 +3670,8 @@ def main(argv=None):
         # §1—§5 постановки П5а: всё, что нужно отчёту, чтобы показать эффект.
         "long_raw": long_raw_stats,
         "err_l1": err_l1, "err_l2": err_l2, "l2_info": l2_info,
-        "err_repeat": args.err_repeat, "th_hard": args.th_hard,
+        "err_repeat": args.err_repeat,
+        "combo_metrics": combo_metrics, "th_hard": args.th_hard,
         "err_th_l2": args.err_th_l2,
         "heldout_bg_stream": bg_stream, "heldout_bg_minutes": heldout_bg_minutes,
         "heldout_bg_files": len(heldout_bg_paths),
@@ -3588,6 +3701,9 @@ def main(argv=None):
         "long_raw_meta": sorted(os.path.basename(p) for p in long_raw_paths),
         "dataset_dir": os.path.abspath(args.data),
     }
+    
+    # combo_metrics already in ctx
+
     report_path = os.path.join(out_dir, "report.md")
     with open(report_path, "w", encoding="utf-8") as f:
         f.write(build_report(ctx))
@@ -3634,6 +3750,7 @@ def main(argv=None):
         "fp_reach": fp_reach,
         "l1_label_counts": ctx["l1_label_counts"],
         "data_dir": os.path.abspath(args.data),
+        "combo_metrics": combo_metrics,
     }
     metrics_path = os.path.join(out_dir, "metrics.json")
     with open(metrics_path, "w", encoding="utf-8") as f:
