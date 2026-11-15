@@ -117,3 +117,10 @@ void kouki_history_push(const kouki_voice_result_t *res)
 }
 
 size_t kouki_history_count(void) { return s_history_count_value; }
+
+/* ---------------------------------------------------------------- wake -- */
+
+void kouki_wake_print_mode_diag(void)
+{
+    printf("wake_mode: auto -> mult\nwake_combo_th: 55\nwake_floor: 65\n");
+}

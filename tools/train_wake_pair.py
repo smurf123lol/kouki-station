@@ -63,6 +63,7 @@ import sys
 import time
 import wave
 from dataclasses import dataclass, field
+from typing import ClassVar, Dict, Any, List, Optional, Tuple
 
 # Воспроизводимость: потоки BLAS/OpenMP и алгоритмы torch обязаны быть
 # фиксированы ДО импорта torch, иначе один и тот же seed даёт разные модели
@@ -268,6 +269,7 @@ CLIP_MAX_FRACTION = 0.05
 
 @dataclass
 class Item:
+    l1_confuser_target: ClassVar[float] = 0.50
     path: str
     cls: str            # positive / negative / confuser
     base: str
@@ -287,15 +289,18 @@ class Item:
 
     @property
     def want_l1(self):
-        """Метка L1: «похоже на фонему слова».
+        """Метка L1: «похоже на фонему слова» (T129 soft target для конфузеров).
 
         Конфузеры («гим», «дин», «джин») для L1 — такие же кандидаты, как само
-        слово: задача первого уровня — не пропустить похожее, а различать
-        уровни должен второй. Если учить L1 отсекать конфузеры, он теряет
-        recall на настоящих попытках (человек сформулировал: «для l1 confusers
-        это скорее позитивы»).
+        слово, но с мягкой меткой (по умолчанию 0.50): задача первого уровня —
+        не пропустить похожее, но и не тянуть градиент на конфузере к 1.0.
         """
-        return 1.0 if self.cls in ("positive", "confuser") else 0.0
+        if self.cls == "positive":
+            return 1.0
+        elif self.cls == "confuser":
+            return float(self.l1_confuser_target)
+        else:
+            return 0.0
 
     @property
     def want_l2(self):
@@ -1199,8 +1204,8 @@ def train_with_error_repeat(arch, ws, th_err, repeat, epochs, seed, verbose=True
 
 
 def cap_negatives(X, y, groups, cap, rng):
-    """Оставляет все позитивы и случайную часть негативов (баланс классов)."""
-    pos = np.where(y == 1.0)[0]
+    """Оставляет все позитивы (и конфузеры > 0) и случайную часть негативов (баланс классов)."""
+    pos = np.where(y > 0.0)[0]
     neg = np.where(y == 0.0)[0]
     if cap and len(neg) > cap:
         neg = rng.choice(neg, size=cap, replace=False)
@@ -1291,8 +1296,8 @@ def train_model(arch, ws, epochs, seed, lr=1e-3, batch=64, pos_weight=2.0, verbo
             va_loss = crit(va_logits, y_va).item()
             probs = torch.sigmoid(va_logits).squeeze(1).numpy()
         yv = y_va.squeeze(1).numpy()
-        rec = float(np.mean(probs[yv == 1] >= 0.5)) if np.any(yv == 1) else 0.0
-        fpr = float(np.mean(probs[yv == 0] >= 0.5)) if np.any(yv == 0) else 0.0
+        rec = float(np.mean(probs[yv >= 0.99] >= 0.5)) if np.any(yv >= 0.99) else 0.0
+        fpr = float(np.mean(probs[yv == 0.0] >= 0.5)) if np.any(yv == 0.0) else 0.0
         hist.append({"epoch": ep, "train_loss": total / max(1, len(X_tr)),
                      "val_loss": va_loss, "val_recall": rec, "val_fpr": fpr})
         if va_loss < best[0]:
@@ -1424,7 +1429,7 @@ def _c_array(name, arr, ctype, per_line=16):
     return "".join(out)
 
 
-def gen_c_header(arch, layers, layout, name):
+def gen_c_header(arch, layers, layout, name, decision_cfg=None):
     """Печатает C-заголовок уровня: int8-веса, float-смещения, float-активации.
 
     ABI 1:1 с `firmware/main/wake_model_ey_gin.h`:
@@ -1458,8 +1463,70 @@ def gen_c_header(arch, layers, layout, name):
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
+""")
 
-#define {up}_MODEL_LEN        {total}
+    if name == "g_l2":
+        mode_enum_map = {
+            0: "WAKE_DECISION_HARD_CASCADE",
+            1: "WAKE_DECISION_ADDITIVE",
+            2: "WAKE_DECISION_MULTIPLICATIVE",
+            3: "WAKE_DECISION_MARGIN_RATIO",
+            4: "WAKE_DECISION_DYNAMIC"
+        }
+        cfg = decision_cfg or {}
+        cfg_mode = cfg.get("mode", 0)
+        cfg_mode_str = mode_enum_map.get(cfg_mode, "WAKE_DECISION_HARD_CASCADE")
+        cfg_th_l1_invoke = cfg.get("th_l1_invoke", 0.35)
+        cfg_th_l1_nom = cfg.get("th_l1_nom", 0.45)
+        cfg_th_floor = cfg.get("th_floor", 0.65)
+        cfg_th_l2_nom = cfg.get("th_l2_nom", 0.80)
+        cfg_combo_th = cfg.get("combo_th", 0.55)
+        cfg_dynamic_k = cfg.get("dynamic_k", 2.0)
+        cfg_dynamic_min = cfg.get("dynamic_min", 0.70)
+        cfg_dynamic_max = cfg.get("dynamic_max", 0.92)
+
+        src.append(f"""
+#ifndef WAKE_DECISION_MODE_T_DEFINED
+#define WAKE_DECISION_MODE_T_DEFINED
+typedef enum {{
+    WAKE_DECISION_HARD_CASCADE   = 0,
+    WAKE_DECISION_ADDITIVE       = 1,
+    WAKE_DECISION_MULTIPLICATIVE = 2,
+    WAKE_DECISION_MARGIN_RATIO   = 3,
+    WAKE_DECISION_DYNAMIC        = 4
+}} wake_decision_mode_t;
+#endif
+
+#ifndef WAKE_CONFIG_DECISION_MODE
+#define WAKE_CONFIG_DECISION_MODE  {cfg_mode_str}
+#endif
+#ifndef WAKE_CONFIG_TH_L1_INVOKE
+#define WAKE_CONFIG_TH_L1_INVOKE   {cfg_th_l1_invoke:.2f}f  /* порог вызова L2 */
+#endif
+#ifndef WAKE_CONFIG_TH_L1_NOM
+#define WAKE_CONFIG_TH_L1_NOM      {cfg_th_l1_nom:.2f}f  /* номинал L1 */
+#endif
+#ifndef WAKE_CONFIG_TH_L2_FLOOR
+#define WAKE_CONFIG_TH_L2_FLOOR    {cfg_th_floor:.2f}f  /* санитарный минимум L2 */
+#endif
+#ifndef WAKE_CONFIG_TH_L2_NOM
+#define WAKE_CONFIG_TH_L2_NOM      {cfg_th_l2_nom:.2f}f  /* номинал L2 */
+#endif
+#ifndef WAKE_CONFIG_COMBO_THRESHOLD
+#define WAKE_CONFIG_COMBO_THRESHOLD {cfg_combo_th:.2f}f /* для additive/mult/margin */
+#endif
+#ifndef WAKE_CONFIG_DYNAMIC_K
+#define WAKE_CONFIG_DYNAMIC_K      {cfg_dynamic_k:.1f}f
+#endif
+#ifndef WAKE_CONFIG_DYNAMIC_MIN
+#define WAKE_CONFIG_DYNAMIC_MIN    {cfg_dynamic_min:.2f}f
+#endif
+#ifndef WAKE_CONFIG_DYNAMIC_MAX
+#define WAKE_CONFIG_DYNAMIC_MAX    {cfg_dynamic_max:.2f}f
+#endif
+""")
+
+    src.append(f"""#define {up}_MODEL_LEN        {total}
 #define {up}_MODEL_PARAMS     {n_params}
 #define {up}_MODEL_FRAMES     {frames}
 #define {up}_MEL_BINS         {mels}
@@ -1622,14 +1689,14 @@ def gen_c_header(arch, layers, layout, name):
     return "".join(src), n_params
 
 
-def write_headers(arch_l1, m1, arch_l2, m2, out_dir):
+def write_headers(arch_l1, m1, arch_l2, m2, out_dir, decision_cfg=None):
     """Пишет оба заголовка и возвращает метаданные (размеры, параметры)."""
     os.makedirs(out_dir, exist_ok=True)
     info = {}
     for arch, model, name in ((arch_l1, m1, "g_l1"), (arch_l2, m2, "g_l2")):
         layers = export_layers(arch, model)
         layout = arena_layout(arch, layers)
-        text, n_params = gen_c_header(arch, layers, layout, name)
+        text, n_params = gen_c_header(arch, layers, layout, name, decision_cfg=decision_cfg)
         path = os.path.join(out_dir, f"wake_model_ey_gin_{arch['name']}.h")
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
@@ -2275,97 +2342,291 @@ def _op_dict(best, target_recall_l1, target_recall_e2e, target_fp_per_hour,
     }
 
 # ---------------------------------------------------------------------------
-# Отчёт
+# T129: Мульти-модовая политика принятия решений и бенчмарк L1
 # ---------------------------------------------------------------------------
 
+MODE_NAMES = {
+    0: "cascade",
+    1: "additive",
+    2: "mult",
+    3: "margin",
+    4: "dynamic"
+}
 
-def compute_combo_metrics(ws_val, streams_bg, op, model_l1, model_l2):
-    """Вычисляет комбо-метрики для отчета (T129 Preview)."""
-    if ws_val is None or len(ws_val) == 0:
-        return {}
-    th1 = op["th_l1"]
-    th2 = op["th_l2"] if op.get("th_l2") is not None else 0.80
-    p1_val = predict(model_l1, ws_val.X_l1)
-    p2_val = predict(model_l2, ws_val.X_l2)
-    y_val = ws_val.y == 1.0
-    hit1_val = p1_val >= th1
+MODE_ENUM_MAP = {
+    0: "WAKE_DECISION_HARD_CASCADE",
+    1: "WAKE_DECISION_ADDITIVE",
+    2: "WAKE_DECISION_MULTIPLICATIVE",
+    3: "WAKE_DECISION_MARGIN_RATIO",
+    4: "WAKE_DECISION_DYNAMIC"
+}
 
-    bg_candidates = []
-    bg_seconds = 0.0
-    if streams_bg:
-        for s in streams_bg:
-            bg_seconds += s.seconds
+
+def eval_decision_vector(p1, p2, mode, cfg):
+    """Векторизованная проверка правила решения (1:1 с EvaluateDecision в app_wake.cpp)."""
+    p1 = np.asarray(p1, dtype=np.float32)
+    p2 = np.asarray(p2, dtype=np.float32)
+    if mode == 0:  # HARD_CASCADE
+        th_l1_nom = cfg.get("th_l1_nom", 0.45)
+        th_l2_nom = cfg.get("th_l2_nom", 0.80)
+        return (p1 >= th_l1_nom) & (p2 >= th_l2_nom)
+    elif mode == 1:  # ADDITIVE
+        th_l1_invoke = cfg.get("th_l1_invoke", 0.35)
+        th_floor = cfg.get("th_floor", 0.65)
+        combo_th = cfg.get("combo_th", 1.35)
+        return (p1 >= th_l1_invoke) & (p2 >= th_floor) & ((p1 + p2) >= combo_th)
+    elif mode == 2:  # MULTIPLICATIVE
+        th_l1_invoke = cfg.get("th_l1_invoke", 0.35)
+        th_floor = cfg.get("th_floor", 0.65)
+        combo_th = cfg.get("combo_th", 0.55)
+        return (p1 >= th_l1_invoke) & (p2 >= th_floor) & ((p1 * p2) >= combo_th)
+    elif mode == 3:  # MARGIN_RATIO
+        th_l1_invoke = cfg.get("th_l1_invoke", 0.35)
+        th_l1_nom = cfg.get("th_l1_nom", 0.45)
+        th_l2_nom = cfg.get("th_l2_nom", 0.80)
+        th_floor = cfg.get("th_floor", 0.65)
+        combo_th = cfg.get("combo_th", 1.15)
+        r1 = p1 / max(th_l1_nom, 1e-4)
+        r2 = p2 / max(th_l2_nom, 1e-4)
+        return (p1 >= th_l1_invoke) & (p2 >= th_floor) & ((r1 * r2) >= combo_th)
+    elif mode == 4:  # DYNAMIC
+        th_l1_invoke = cfg.get("th_l1_invoke", 0.35)
+        th_l2_nom = cfg.get("th_l2_nom", 0.80)
+        th_floor = cfg.get("th_floor", 0.65)
+        k = cfg.get("dynamic_k", 2.0)
+        d_min = cfg.get("dynamic_min", 0.70)
+        d_max = cfg.get("dynamic_max", 0.92)
+        dyn_th = np.clip(th_l2_nom - k * (p1 - th_l1_invoke), d_min, d_max)
+        return (p1 >= th_l1_invoke) & (p2 >= th_floor) & (p2 >= dyn_th)
+    return np.zeros(len(p1), dtype=bool)
+
+
+def extract_stream_candidates(streams, th_invoke):
+    """Возвращает (cands_p1, cands_p2, total_hours)."""
+    cands_p1 = []
+    cands_p2 = []
+    total_seconds = 0.0
+    if streams:
+        for s in streams:
+            total_seconds += s.seconds
             streak = 0
             for i in range(len(s.p1)):
-                if s.p1[i] >= th1:
+                if s.p1[i] >= th_invoke:
                     streak += 1
                     if streak >= CONSECUTIVE_HITS:
                         streak = 0
-                        p1_val_i = float(s.p1[i])
-                        p2_val_i = float(s.p2[i])
-                        bg_candidates.append((p1_val_i, p2_val_i))
+                        cands_p1.append(float(s.p1[i]))
+                        cands_p2.append(float(s.p2[i]))
                 else:
                     streak = 0
-    bg_hours = max(bg_seconds / 3600.0, 1e-9)
+    hours = max(total_seconds / 3600.0, 1e-9)
+    return np.array(cands_p1, dtype=np.float32), np.array(cands_p2, dtype=np.float32), hours
 
-    rules_def = [
-        ("Базовый каскад", f"L2 >= {th2:.2f}", lambda p1, p2: p2 >= th2),
-        ("Аддитивный (1.35)", "L2 >= 0.70 & L1+L2 >= 1.35", lambda p1, p2: (p2 >= 0.70) and (p1 + p2 >= 1.35)),
-        ("Аддитивный (1.45)", "L2 >= 0.70 & L1+L2 >= 1.45", lambda p1, p2: (p2 >= 0.70) and (p1 + p2 >= 1.45)),
-        ("Мультипликативный (0.50)", "L2 >= 0.70 & L1*L2 >= 0.50", lambda p1, p2: (p2 >= 0.70) and (p1 * p2 >= 0.50)),
-        ("Мультипликативный (0.65)", "L2 >= 0.70 & L1*L2 >= 0.65", lambda p1, p2: (p2 >= 0.70) and (p1 * p2 >= 0.65)),
-        ("Запас порога (1.15)", "Margin(0.45, 0.80) >= 1.15", lambda p1, p2: (p2 >= 0.70) and ((p1/0.45)*(p2/0.80) >= 1.15)),
-    ]
-    rules_res = []
-    for rname, cond_str, fn in rules_def:
-        ok_val = hit1_val & np.array([fn(p1, p2) for p1, p2 in zip(p1_val, p2_val)])
-        rec = float(np.mean(ok_val[y_val])) if np.any(y_val) else 0.0
-        fpr = float(np.mean(ok_val[~y_val])) if np.any(~y_val) else 0.0
-        conf = sum(1 for p1, p2 in bg_candidates if fn(p1, p2))
-        rules_res.append({
-            "name": rname,
-            "cond": cond_str,
-            "recall": rec,
-            "fpr": fpr,
-            "confirmed": conf,
-            "fp_per_hour": conf / bg_hours if bg_hours > 0 else 0.0
-        })
 
-    stats = {}
-    pos_idx = np.where(y_val & hit1_val)[0]
-    if len(pos_idx):
-        p1_p = p1_val[pos_idx]
-        p2_p = p2_val[pos_idx]
-        stats["Позитивы (val)"] = {
-            "n": len(pos_idx),
-            "med_l1": float(np.median(p1_p)),
-            "med_l2": float(np.median(p2_p)),
-            "med_add": float(np.median(p1_p + p2_p)),
-            "med_mult": float(np.median(p1_p * p2_p)),
+def benchmark_l1_variants(arch_dict, ws_train_bal, ws_val, epochs, seed, confuser_target=0.50):
+    """Обучает и сравнивает 4 архитектурных варианта L1 (base, deep, wide, wide-deep) (T129)."""
+    print("\n" + "=" * 70)
+    print("=== БЕНЧМАРК ВАРИАНТОВ L1 (на мягких целевых метках конфузеров) ===")
+    print("=" * 70)
+    variants = ["base", "deep", "wide", "wide-deep"]
+    results = []
+
+    y_val = (ws_val.y == 1.0)
+    conf_val = (ws_val.y == 0.0) & (ws_val.y_l1 > 0.0)
+    neg_val = (ws_val.y == 0.0) & (ws_val.y_l1 == 0.0)
+
+    for vname in variants:
+        if vname not in arch_dict:
+            continue
+        arch = arch_dict[vname]
+        print(f"\n--> Обучение L1 вариант '{vname}' ({epochs} эпох, seed={seed})...")
+        m, _ = train_model(arch, ws_train_bal, epochs, seed, lr=1.5e-3, pos_weight=2.5, verbose=False)
+        p1 = predict(m, ws_val.X_l1)
+
+        # Метрики
+        rec35 = float(np.mean(p1[y_val] >= 0.35)) if np.any(y_val) else 0.0
+        rec45 = float(np.mean(p1[y_val] >= 0.45)) if np.any(y_val) else 0.0
+        conf_mean = float(np.mean(p1[conf_val])) if np.any(conf_val) else 0.0
+        conf35 = float(np.mean(p1[conf_val] >= 0.35)) if np.any(conf_val) else 0.0
+        neg_fpr35 = float(np.mean(p1[neg_val] >= 0.35)) if np.any(neg_val) else 0.0
+
+        pos_neg_mask = y_val | neg_val
+        auc = auc_score(p1[pos_neg_mask], ws_val.y[pos_neg_mask]) if np.any(pos_neg_mask) else 0.0
+
+        budget = arch_budget(arch, m)
+        res = {
+            "variant": vname,
+            "params": budget["params"],
+            "arena_kb": budget["arena_kb"],
+            "rec35": rec35,
+            "rec45": rec45,
+            "conf_mean": conf_mean,
+            "conf35": conf35,
+            "neg_fpr35": neg_fpr35,
+            "auc": auc
         }
-    conf_mask = (~y_val) & (ws_val.y_l1 == 1.0) & hit1_val
-    conf_idx = np.where(conf_mask)[0]
-    if len(conf_idx):
-        p1_c = p1_val[conf_idx]
-        p2_c = p2_val[conf_idx]
-        stats["Конфузеры (val)"] = {
-            "n": len(conf_idx),
-            "med_l1": float(np.median(p1_c)),
-            "med_l2": float(np.median(p2_c)),
-            "med_add": float(np.median(p1_c + p2_c)),
-            "med_mult": float(np.median(p1_c * p2_c)),
-        }
-    if bg_candidates:
-        p1_b = np.array([b[0] for b in bg_candidates])
-        p2_b = np.array([b[1] for b in bg_candidates])
-        stats["Кандидаты фона"] = {
-            "n": len(bg_candidates),
-            "med_l1": float(np.median(p1_b)),
-            "med_l2": float(np.median(p2_b)),
-            "med_add": float(np.median(p1_b + p2_b)),
-            "med_mult": float(np.median(p1_b * p2_b)),
-        }
-    return {"rules": rules_res, "stats": stats}
+        results.append(res)
+        print(f"    {vname:10s} | params: {budget['params']:5d} | arena: {budget['arena_kb']:5.1f} KB | "
+              f"rec@0.35: {rec35*100:5.1f}% | conf_mean: {conf_mean:.3f} | neg_fpr@0.35: {neg_fpr35*100:4.1f}% | AUC: {auc:.4f}")
+
+    print("\nСводная таблица вариантов L1:")
+    print("| вариант | параметры | арена (КБ) | recall@0.35 | recall@0.45 | confuser mean | conf>=0.35 | neg FPR@0.35 | AUC |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for r in results:
+        print(f"| {r['variant']} | {r['params']} | {r['arena_kb']:.1f} | {r['rec35']*100:.1f}% | {r['rec45']*100:.1f}% | {r['conf_mean']:.3f} | {r['conf35']*100:.1f}% | {r['neg_fpr35']*100:.1f}% | {r['auc']:.4f} |")
+    print("=" * 70 + "\n")
+    return results
+
+
+def sweep_decision_modes(model_l1, model_l2, ws_val, streams_fp,
+                         target_fp_per_hour=1.0, target_recall_e2e=0.95):
+    """Свип по всем 5 модам принятия решений детектора wake word (T129 §5.2)."""
+    p1_val = predict(model_l1, ws_val.X_l1)
+    p2_val = predict(model_l2, ws_val.X_l2)
+    y_val = (ws_val.y == 1.0)
+
+    # Кандидаты на continuous фоне
+    bg_p1_035, bg_p2_035, bg_hours = extract_stream_candidates(streams_fp, 0.35)
+    bg_cascade_cands = {}
+    for th1 in (0.35, 0.40, 0.45):
+        bg_cascade_cands[th1] = extract_stream_candidates(streams_fp, th1)
+
+    # 0. HARD_CASCADE
+    cascade_rows = []
+    for th1 in (0.35, 0.40, 0.45):
+        cands_p1, cands_p2, chours = bg_cascade_cands[th1]
+        for th2 in (0.50, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 0.98):
+            cfg = {"th_l1_nom": th1, "th_l2_nom": th2, "th_l1_invoke": th1, "th_floor": 0.65}
+            ok_val = eval_decision_vector(p1_val, p2_val, 0, cfg)
+            rec = float(np.mean(ok_val[y_val])) if np.any(y_val) else 0.0
+            fpr = float(np.mean(ok_val[~y_val])) if np.any(~y_val) else 0.0
+            conf = int(np.sum(eval_decision_vector(cands_p1, cands_p2, 0, cfg)))
+            fp_h = conf / chours if chours > 0 else 0.0
+            cascade_rows.append({
+                "mode": 0, "mode_name": "cascade", "cond": f"L1>={th1:.2f} & L2>={th2:.2f}",
+                "cfg": cfg, "recall_e2e": rec, "val_fpr": fpr,
+                "confirmed": conf, "fp_per_hour": fp_h,
+                "th_l1_nom": th1, "th_l2_nom": th2, "th_l1_invoke": th1, "th_floor": 0.65,
+                "combo_th": 0.0, "dynamic_k": 2.0, "dynamic_min": 0.70, "dynamic_max": 0.92
+            })
+
+    # 1. ADDITIVE
+    additive_rows = []
+    for floor in (0.50, 0.60, 0.65, 0.70):
+        for combo in (0.90, 1.00, 1.10, 1.20, 1.25, 1.30, 1.35, 1.40, 1.45, 1.50, 1.60):
+            cfg = {"th_l1_invoke": 0.35, "th_floor": floor, "combo_th": combo, "th_l1_nom": 0.45, "th_l2_nom": 0.80}
+            ok_val = eval_decision_vector(p1_val, p2_val, 1, cfg)
+            rec = float(np.mean(ok_val[y_val])) if np.any(y_val) else 0.0
+            fpr = float(np.mean(ok_val[~y_val])) if np.any(~y_val) else 0.0
+            conf = int(np.sum(eval_decision_vector(bg_p1_035, bg_p2_035, 1, cfg)))
+            fp_h = conf / bg_hours if bg_hours > 0 else 0.0
+            additive_rows.append({
+                "mode": 1, "mode_name": "additive", "cond": f"L2>={floor:.2f} & L1+L2>={combo:.2f}",
+                "cfg": cfg, "recall_e2e": rec, "val_fpr": fpr,
+                "confirmed": conf, "fp_per_hour": fp_h,
+                "th_l1_nom": 0.45, "th_l2_nom": 0.80, "th_l1_invoke": 0.35, "th_floor": floor,
+                "combo_th": combo, "dynamic_k": 2.0, "dynamic_min": 0.70, "dynamic_max": 0.92
+            })
+
+    # 2. MULTIPLICATIVE
+    mult_rows = []
+    for floor in (0.50, 0.60, 0.65, 0.70):
+        for combo in (0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80):
+            cfg = {"th_l1_invoke": 0.35, "th_floor": floor, "combo_th": combo, "th_l1_nom": 0.45, "th_l2_nom": 0.80}
+            ok_val = eval_decision_vector(p1_val, p2_val, 2, cfg)
+            rec = float(np.mean(ok_val[y_val])) if np.any(y_val) else 0.0
+            fpr = float(np.mean(ok_val[~y_val])) if np.any(~y_val) else 0.0
+            conf = int(np.sum(eval_decision_vector(bg_p1_035, bg_p2_035, 2, cfg)))
+            fp_h = conf / bg_hours if bg_hours > 0 else 0.0
+            mult_rows.append({
+                "mode": 2, "mode_name": "mult", "cond": f"L2>={floor:.2f} & L1*L2>={combo:.2f}",
+                "cfg": cfg, "recall_e2e": rec, "val_fpr": fpr,
+                "confirmed": conf, "fp_per_hour": fp_h,
+                "th_l1_nom": 0.45, "th_l2_nom": 0.80, "th_l1_invoke": 0.35, "th_floor": floor,
+                "combo_th": combo, "dynamic_k": 2.0, "dynamic_min": 0.70, "dynamic_max": 0.92
+            })
+
+    # 3. MARGIN_RATIO
+    margin_rows = []
+    for floor in (0.50, 0.60, 0.65, 0.70):
+        for combo in (0.70, 0.80, 0.90, 1.00, 1.10, 1.15, 1.20, 1.25, 1.30, 1.40):
+            cfg = {"th_l1_invoke": 0.35, "th_l1_nom": 0.45, "th_l2_nom": 0.80, "th_floor": floor, "combo_th": combo}
+            ok_val = eval_decision_vector(p1_val, p2_val, 3, cfg)
+            rec = float(np.mean(ok_val[y_val])) if np.any(y_val) else 0.0
+            fpr = float(np.mean(ok_val[~y_val])) if np.any(~y_val) else 0.0
+            conf = int(np.sum(eval_decision_vector(bg_p1_035, bg_p2_035, 3, cfg)))
+            fp_h = conf / bg_hours if bg_hours > 0 else 0.0
+            margin_rows.append({
+                "mode": 3, "mode_name": "margin", "cond": f"L2>={floor:.2f} & (L1/0.45)*(L2/0.80)>={combo:.2f}",
+                "cfg": cfg, "recall_e2e": rec, "val_fpr": fpr,
+                "confirmed": conf, "fp_per_hour": fp_h,
+                "th_l1_nom": 0.45, "th_l2_nom": 0.80, "th_l1_invoke": 0.35, "th_floor": floor,
+                "combo_th": combo, "dynamic_k": 2.0, "dynamic_min": 0.70, "dynamic_max": 0.92
+            })
+
+    # 4. DYNAMIC_THRESHOLD
+    dynamic_rows = []
+    for floor in (0.60, 0.65, 0.70):
+        for th2_nom in (0.75, 0.80, 0.85, 0.90):
+            for k in (1.0, 1.5, 2.0, 2.5, 3.0):
+                cfg = {"th_l1_invoke": 0.35, "th_floor": floor, "th_l2_nom": th2_nom,
+                       "dynamic_k": k, "dynamic_min": 0.70, "dynamic_max": 0.92, "th_l1_nom": 0.45}
+                ok_val = eval_decision_vector(p1_val, p2_val, 4, cfg)
+                rec = float(np.mean(ok_val[y_val])) if np.any(y_val) else 0.0
+                fpr = float(np.mean(ok_val[~y_val])) if np.any(~y_val) else 0.0
+                conf = int(np.sum(eval_decision_vector(bg_p1_035, bg_p2_035, 4, cfg)))
+                fp_h = conf / bg_hours if bg_hours > 0 else 0.0
+                dynamic_rows.append({
+                    "mode": 4, "mode_name": "dynamic", "cond": f"L2>={floor:.2f} & dyn(k={k:.1f},th2={th2_nom:.2f})",
+                    "cfg": cfg, "recall_e2e": rec, "val_fpr": fpr,
+                    "confirmed": conf, "fp_per_hour": fp_h,
+                    "th_l1_nom": 0.45, "th_l2_nom": th2_nom, "th_l1_invoke": 0.35, "th_floor": floor,
+                    "combo_th": 0.0, "dynamic_k": k, "dynamic_min": 0.70, "dynamic_max": 0.92
+                })
+
+    all_mode_rows = [cascade_rows, additive_rows, mult_rows, margin_rows, dynamic_rows]
+
+    # Для каждого режима отбираем лучшую точку
+    best_by_mode = []
+    alternatives = []
+    for m_idx, rows in enumerate(all_mode_rows):
+        ok_fp = [r for r in rows if r["fp_per_hour"] <= target_fp_per_hour]
+        if ok_fp:
+            best_r = max(ok_fp, key=lambda r: (round(r["recall_e2e"], 4), -r["fp_per_hour"], -r["val_fpr"]))
+        else:
+            best_r = min(rows, key=lambda r: (r["fp_per_hour"], -r["recall_e2e"]))
+        best_by_mode.append(best_r)
+        alternatives.append(best_r)
+
+    # Выбор среди всех 5 режимов (§5.2 п.3-4)
+    # Проверяем, есть ли комбо-моды (индексы 1..4), удержавшие FP/час <= target_fp_per_hour
+    combo_ok = [best_by_mode[i] for i in range(1, 5) if best_by_mode[i]["fp_per_hour"] <= target_fp_per_hour]
+    cascade_best = best_by_mode[0]
+
+    if not combo_ok:
+        # Автоматический откат на HARD_CASCADE
+        chosen = dict(cascade_best)
+        chosen["fallback"] = True
+        chosen["fallback_reason"] = "Ни одна комбо-мода не удержала FP/час <= 1.0 на continuous фоне"
+    else:
+        # Среди подходящих режимов выбираем максимальный recall
+        all_ok = [r for r in best_by_mode if r["fp_per_hour"] <= target_fp_per_hour]
+        # При равенстве recall — преимущество более простой моде: cascade(0) < additive(1) < mult(2) < margin(3) < dynamic(4)
+        chosen = max(all_ok, key=lambda r: (round(r["recall_e2e"], 4), -r["fp_per_hour"], -r["mode"]))
+        chosen = dict(chosen)
+        chosen["fallback"] = (chosen["mode"] == 0)
+        chosen["fallback_reason"] = ""
+
+    return {
+        "chosen": chosen,
+        "alternatives": alternatives,
+        "best_by_mode": best_by_mode
+    }
+
+
+def compute_combo_metrics(ws_val, streams_bg, op, model_l1, model_l2):
+    """Вычисляет сводные комбо-метрики (обратная совместимость с T128)."""
+    return sweep_decision_modes(model_l1, model_l2, ws_val, streams_bg)
 
 
 def pct(v):
@@ -2596,23 +2857,25 @@ def build_report(ctx):
     add("")
 
     
-    combo = ctx.get("combo_metrics")
-    if combo and combo.get("rules"):
-        add("### 3.2. Дополнительные комбо-метрики (T129 Preview)\n")
-        add("Сравнение стратегий принятия решений на val и continuous held-out фоне (при кандидатах L1):\n")
-        add("| стратегия | условие | recall e2e (val) | FPR val | подтверждено (фон) | FP/час фон |\n"
-            "| --- | --- | --- | --- | --- | --- |")
-        for r in combo.get("rules", []):
-            add(f"| {r['name']} | `{r['cond']}` | {pct(r['recall'])} | {pct(r['fpr'])} | {r['confirmed']} | {fmt_fp(r['fp_per_hour'])} |")
+    dec = ctx.get("decision")
+    if dec:
+        add("### 3.2. Мульти-модовая политика принятия решений (T129)\n")
+        add("Сравнение всех 5 режимов принятия решений на val и continuous held-out фоне:\n")
+        add("| режим | условие / параметры | recall e2e (val) | FPR val | подтверждено (фон) | FP/час (фон) | статус |\n"
+            "| --- | --- | --- | --- | --- | --- | --- |")
+        ch = dec.get("chosen", {})
+        for alt in dec.get("alternatives", []):
+            is_chosen = (alt["mode"] == ch.get("mode") and not ch.get("fallback")) or \
+                        (alt["mode"] == 0 and ch.get("fallback"))
+            status = "**ВЫБРАН**" if is_chosen else ("откат" if alt["mode"] == 0 and ch.get("fallback") else "альтернатива")
+            add(f"| `{alt['mode_name']}` | `{alt['cond']}` | {pct(alt['recall_e2e'])} | {pct(alt['val_fpr'])} | {alt.get('confirmed', 0)} | {fmt_fp(alt['fp_per_hour'])} | {status} |")
         add("")
-        stats = combo.get("stats", {})
-        if stats:
-            add("Распределение скоров на кандидатах L1:\n")
-            add("| группа | N | медиана L1 | медиана L2 | медиана L1+L2 | медиана L1*L2 |\n"
-                "| --- | --- | --- | --- | --- | --- |")
-            for grp, s in stats.items():
-                add(f"| {grp} | {s['n']} | {s['med_l1']:.3f} | {s['med_l2']:.3f} | {s['med_add']:.3f} | {s['med_mult']:.3f} |")
-        add("")
+        if ch.get("fallback"):
+            add(f"> **Внимание (Fallback):** Ни одна комбо-мода не удержала FP/час <= {ctx.get('target_fp_per_hour', 1.0):.1f}. "
+                f"Выполнен автоматический откат на режим `HARD_CASCADE` с порогами L1={ch.get('th_l1_nom', 0.45):.2f}, L2={ch.get('th_l2_nom', 0.80):.2f}.\n")
+        else:
+            add(f"**Выбор тренера:** `{ch.get('mode_name')}` (порог {ch.get('combo_th', 0.55):.2f}, санитарный floor {ch.get('th_floor', 0.65):.2f}, "
+                f"recall e2e {pct(ch.get('recall_e2e'))}, FP/час {fmt_fp(ch.get('fp_per_hour'))}).\n")
 
     add("## 4. Состав датасета\n")
     add("| класс | raw | augmented | station |\n| --- | --- | --- | --- |")
@@ -3044,6 +3307,12 @@ def parse_args(argv=None):
     p.add_argument("--firmware-main", default="firmware/main",
                    help="каталог прошивки для --export")
     p.add_argument("--epochs", type=int, default=30, help="эпох на модель")
+    p.add_argument("--l1-confuser-target", type=float, default=0.50,
+                   help="мягкая целевая метка L1 для конфузеров (по умолчанию 0.50, "
+                        "в диапазоне [0.0, 1.0]). Позитив — 1.0, шум — 0.0")
+    p.add_argument("--benchmark-l1", action="store_true",
+                   help="прогнать и сравнить все 4 варианта L1 (base, deep, wide, wide-deep) "
+                        "на мягких метках перед основным обучением")
     p.add_argument("--noise-probe", default=",".join(NOISE_PROBE_FILES),
                    help="через запятую: имена файлов held-out фона для отдельного "
                         "замера шумового FP/час (по умолчанию "
@@ -3142,10 +3411,12 @@ def choose_holdout_days(station_items, requested):
 
 def main(argv=None):
     args = parse_args(argv)
+    Item.l1_confuser_target = args.l1_confuser_target
     t_start = time.time()
     out_dir = os.path.abspath(args.out)
     os.makedirs(out_dir, exist_ok=True)
     print(f"[0] выходной каталог {out_dir}")
+    print(f"    L1 soft target для конфузеров: {args.l1_confuser_target:.2f}")
 
     if args.quick:
         args.epochs = min(args.epochs, 4)
@@ -3252,7 +3523,7 @@ def main(argv=None):
 
     n_pos_tr = int(np.sum(ws_train.y == 1.0))
     n_neg_tr = int(np.sum(ws_train.y == 0.0))
-    n_pos_tr_l1 = int(np.sum(ws_train.y_l1 == 1.0))
+    n_pos_tr_l1 = int(np.sum(ws_train.y_l1 > 0.0))
     print(f"    train окон {len(ws_train)} (L2 pos {n_pos_tr} / neg {n_neg_tr}; "
           f"L1 pos {n_pos_tr_l1} / neg {int(np.sum(ws_train.y_l1 == 0.0))})")
     print(f"    val   окон {len(ws_val)} (pos {int(np.sum(ws_val.y == 1.0))})")
@@ -3268,8 +3539,12 @@ def main(argv=None):
     ws_train_bal = subsample(ws_train, keep)
     neg_cap_l2 = n_pos_tr * (2 if args.quick else 3)
     print(f"    train L1 сбалансирован: {len(ws_train_bal)} окон "
-          f"(pos {int(np.sum(ws_train_bal.y_l1 == 1.0))}, "
+          f"(pos {int(np.sum(ws_train_bal.y_l1 > 0.0))}, "
           f"neg {int(np.sum(ws_train_bal.y_l1 == 0.0))})")
+
+    if args.benchmark_l1:
+        benchmark_l1_variants(ARCH_L1_VARIANTS, ws_train_bal, ws_val,
+                              args.epochs, args.seed, args.l1_confuser_target)
 
     # ---- 4. Обучение -----------------------------------------------------
     arch_l1 = ARCH_L1_VARIANTS[args.arch_l1]
@@ -3405,6 +3680,14 @@ def main(argv=None):
                              fp_stream_name=fp_name, fp_stream_alt_name=alt_name)
     op = pick_operating_point(curve, args.target_recall_l1,
                               args.target_recall_e2e, args.target_fp_per_hour)
+    print("    [T129] оценка 5 режимов решения детектора (cascade/additive/mult/margin/dynamic)...")
+    decision_res = sweep_decision_modes(model_l1, model_l2, ws_val, fp_streams,
+                                        target_fp_per_hour=args.target_fp_per_hour,
+                                        target_recall_e2e=args.target_recall_e2e)
+    ch = decision_res["chosen"]
+    print(f"    [T129] выбран режим: {ch['mode_name']} (порог={ch.get('combo_th', 0.0):.2f}, "
+          f"floor={ch.get('th_floor', 0.65):.2f}, fallback={ch.get('fallback', False)}), "
+          f"recall e2e {ch['recall_e2e']*100:.1f}%, FP/час {fmt_fp(ch['fp_per_hour'])}")
     # Разрешение замера: на таком фоне одно ложное подтверждение = resolution.
     fp_seconds = sum(s.seconds for s in fp_streams)
     fp_minutes = fp_seconds / 60.0
@@ -3455,7 +3738,7 @@ def main(argv=None):
         hdr_dir = os.path.abspath(args.firmware_main)
     else:
         hdr_dir = os.path.join(out_dir, "firmware_main")
-    info = write_headers(arch_l1, model_l1, ARCH_L2, model_l2, hdr_dir)
+    info = write_headers(arch_l1, model_l1, ARCH_L2, model_l2, hdr_dir, decision_cfg=ch)
     for lvl in ("l1", "l2"):
         print(f"    {lvl}: {info[lvl]['model_len']} байт весов, "
               f"{info[lvl]['params']} параметров, арена {info[lvl]['arena_kb']:.1f} КБ -> "
@@ -3700,9 +3983,8 @@ def main(argv=None):
         },
         "long_raw_meta": sorted(os.path.basename(p) for p in long_raw_paths),
         "dataset_dir": os.path.abspath(args.data),
+        "decision": decision_res,
     }
-    
-    # combo_metrics already in ctx
 
     report_path = os.path.join(out_dir, "report.md")
     with open(report_path, "w", encoding="utf-8") as f:
@@ -3751,6 +4033,24 @@ def main(argv=None):
         "l1_label_counts": ctx["l1_label_counts"],
         "data_dir": os.path.abspath(args.data),
         "combo_metrics": combo_metrics,
+        "decision": {
+            "mode": ch["mode"],
+            "mode_name": ch["mode_name"],
+            "fallback": ch.get("fallback", False),
+            "fallback_reason": ch.get("fallback_reason", ""),
+            "th_l1_invoke": ch.get("th_l1_invoke", 0.35),
+            "th_l1_nom": ch.get("th_l1_nom", 0.45),
+            "th_floor": ch.get("th_floor", 0.65),
+            "th_l2_nom": ch.get("th_l2_nom", 0.80),
+            "combo_th": ch.get("combo_th", 0.55),
+            "dynamic_k": ch.get("dynamic_k", 2.0),
+            "dynamic_min": ch.get("dynamic_min", 0.70),
+            "dynamic_max": ch.get("dynamic_max", 0.92),
+            "recall_e2e": ch["recall_e2e"],
+            "fp_per_hour": ch["fp_per_hour"],
+            "recall_e2e_matrix": {m["mode_name"]: m["recall_e2e"] for m in decision_res["alternatives"]},
+            "alternatives": decision_res["alternatives"]
+        },
     }
     metrics_path = os.path.join(out_dir, "metrics.json")
     with open(metrics_path, "w", encoding="utf-8") as f:

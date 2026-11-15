@@ -1,0 +1,43 @@
+# wake-modes — переключение режимов решения wake word через консоль (T129 П4)
+max-seconds: 14
+nvs: wake
+
+# 1) Загрузка и проверка начального режима
+4.00 serial show
+4.50 serial state
+
+# 2) Установка режима mult и порога combo
+5.50 serial set_wake_mode mult
+6.00 serial set_wake_combo_th 55
+6.50 serial diag
+
+# 3) Установка режима additive
+7.50 serial set_wake_mode additive
+8.00 serial state
+
+# 4) Возврат на auto
+9.00 serial set_wake_mode auto
+9.50 serial show
+10.50 stop
+
+expect:
+# Консоль поднялась
++ === Kouki Station Console ===
+# Команда show / state показывает режим и порог
++ wake_mode:
++ wake_combo_th:
+# Переключение на mult
++ OK (режим wake-word: mult
+# Установка combo_th
++ OK (порог комбо wake-word: 55%
+# Диагностика показывает режим и пороги
++ wake_mode:
++ wake_combo_th:
++ wake_floor:
+# Переключение на additive
++ OK (режим wake-word: additive
+# Возврат на auto
++ OK (режим wake-word: auto
+- Guru Meditation
+- abort()
+- assert failed

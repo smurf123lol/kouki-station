@@ -134,7 +134,7 @@ int feed_chunks(const std::vector<int16_t> &pcm)
 long long g_clock_base_us = 0;
 
 /** Общий сброс перед каждым тестом: чистая NVS, конфигурация, моки, детектор. */
-void reset_all(bool wake_enabled = true, uint8_t threshold = 65)
+void reset_all(bool wake_enabled = true, uint8_t threshold = 65, uint8_t wake_mode = 255, uint8_t combo_th = 0)
 {
     /* Классы — единственные экземпляры на процесс (фабрики kouki::wake() и
      * kouki::wake_verify()), поэтому состояние от прошлого теста снимаем
@@ -148,6 +148,12 @@ void reset_all(bool wake_enabled = true, uint8_t threshold = 65)
     nvs_mock_seed_str(kNs, "srv_token", "0123456789abcdef");
     nvs_mock_seed_u8(kNs, "wake_en", wake_enabled ? 1 : 0);
     nvs_mock_seed_u8(kNs, "wake_th", threshold);
+    if (wake_mode != 255) {
+        nvs_mock_seed_u8(kNs, "wake_mode", wake_mode);
+    }
+    if (combo_th != 0) {
+        nvs_mock_seed_u8(kNs, "wake_combo_th", combo_th);
+    }
     /* Уже мигрированная запись (app_config.cpp:122-132): без этого флага
      * значения >= 90 одноразово переводятся в 65, и проверка верхней границы
      * слайдера мерила бы миграцию, а не порог. */
@@ -899,6 +905,218 @@ static void test_judge_reduce_to_l1()
     CHECK(worst <= 1e-6f, "расхождение не больше 1e-6");
 }
 
+static void test_decision_truth_table()
+{
+    std::printf("[TEST] 25. truth-table всех 5 режимов решения (T129 П4)...\n");
+
+    kouki::WakeDecisionConfig base_cfg{};
+    base_cfg.th_l1_invoke = 0.35f;
+    base_cfg.th_l1_nom = 0.45f;
+    base_cfg.th_l2_floor = 0.65f;
+    base_cfg.th_l2_nom = 0.80f;
+
+    // 1. HARD_CASCADE (th_l1_nom 0.45, th_l2_nom 0.80)
+    {
+        base_cfg.mode = WAKE_DECISION_HARD_CASCADE;
+        float s = 0.0f;
+        CHECK(kouki::EvaluateDecision(1.0f, 1.0f, base_cfg, &s) == true, "cascade (1,1) -> true");
+        CHECK(kouki::EvaluateDecision(1.0f, 0.90f, base_cfg, &s) == true, "cascade (1,0.9) -> true");
+        CHECK(kouki::EvaluateDecision(0.99f, 0.79f, base_cfg, &s) == false, "cascade (0.99,0.79) -> false (l2 ниже nom)");
+        CHECK(kouki::EvaluateDecision(0.62f, 0.91f, base_cfg, &s) == true, "cascade (0.62,0.91) -> true");
+        CHECK(kouki::EvaluateDecision(0.44f, 0.99f, base_cfg, &s) == false, "cascade (0.44,0.99) -> false (l1 ниже nom)");
+        CHECK(kouki::EvaluateDecision(0.35f, 0.40f, base_cfg, &s) == false, "cascade (0.35,0.40) -> false");
+        CHECK(kouki::EvaluateDecision(0.0f, 1.0f, base_cfg, &s) == false, "cascade (0,1) -> false");
+    }
+
+    // 2. ADDITIVE (floor 0.65, combo 1.35)
+    {
+        base_cfg.mode = WAKE_DECISION_ADDITIVE;
+        base_cfg.combo_threshold = 1.35f;
+        float s = 0.0f;
+        CHECK(kouki::EvaluateDecision(1.0f, 1.0f, base_cfg, &s) == true, "add (1,1) -> true");
+        CHECK(kouki::EvaluateDecision(1.0f, 0.90f, base_cfg, &s) == true, "add (1,0.9) -> true");
+        CHECK(kouki::EvaluateDecision(0.99f, 0.79f, base_cfg, &s) == true, "add (0.99,0.79) -> true");
+        CHECK(kouki::EvaluateDecision(0.62f, 0.91f, base_cfg, &s) == true, "add (0.62,0.91) -> true");
+        CHECK(kouki::EvaluateDecision(0.44f, 0.99f, base_cfg, &s) == true, "add (0.44,0.99) -> true");
+        CHECK(kouki::EvaluateDecision(0.35f, 0.40f, base_cfg, &s) == false, "add (0.35,0.40) -> false (floor)");
+        CHECK(kouki::EvaluateDecision(0.0f, 1.0f, base_cfg, &s) == false, "add (0,1) -> false (sum 1.0 < 1.35)");
+        CHECK(kouki::EvaluateDecision(1.0f, 0.64f, base_cfg, &s) == false, "add floor rejects 0.64");
+    }
+
+    // 3. MULTIPLICATIVE (floor 0.65, combo 0.55)
+    {
+        base_cfg.mode = WAKE_DECISION_MULTIPLICATIVE;
+        base_cfg.combo_threshold = 0.55f;
+        float s = 0.0f;
+        CHECK(kouki::EvaluateDecision(1.0f, 1.0f, base_cfg, &s) == true, "mult (1,1) -> true");
+        CHECK(kouki::EvaluateDecision(1.0f, 0.90f, base_cfg, &s) == true, "mult (1,0.9) -> true");
+        CHECK(kouki::EvaluateDecision(0.99f, 0.79f, base_cfg, &s) == true, "mult (0.99,0.79) -> true");
+        CHECK(kouki::EvaluateDecision(0.62f, 0.91f, base_cfg, &s) == true, "mult (0.62,0.91) -> true");
+        CHECK(kouki::EvaluateDecision(0.44f, 0.99f, base_cfg, &s) == false, "mult (0.44,0.99) -> false (0.4356 < 0.55)");
+        CHECK(kouki::EvaluateDecision(0.35f, 0.40f, base_cfg, &s) == false, "mult (0.35,0.40) -> false (floor)");
+        CHECK(kouki::EvaluateDecision(0.0f, 1.0f, base_cfg, &s) == false, "mult (0,1) -> false");
+        CHECK(kouki::EvaluateDecision(1.0f, 0.64f, base_cfg, &s) == false, "mult floor rejects 0.64");
+    }
+
+    // 4. MARGIN_RATIO (floor 0.65, nom 0.45/0.80, combo 1.15)
+    {
+        base_cfg.mode = WAKE_DECISION_MARGIN_RATIO;
+        base_cfg.combo_threshold = 1.15f;
+        float s = 0.0f;
+        CHECK(kouki::EvaluateDecision(1.0f, 1.0f, base_cfg, &s) == true, "margin (1,1) -> true");
+        CHECK(kouki::EvaluateDecision(1.0f, 0.90f, base_cfg, &s) == true, "margin (1,0.9) -> true");
+        CHECK(kouki::EvaluateDecision(0.99f, 0.79f, base_cfg, &s) == true, "margin (0.99,0.79) -> true");
+        CHECK(kouki::EvaluateDecision(0.62f, 0.91f, base_cfg, &s) == true, "margin (0.62,0.91) -> true");
+        CHECK(kouki::EvaluateDecision(0.44f, 0.99f, base_cfg, &s) == true, "margin (0.44,0.99) -> true");
+        CHECK(kouki::EvaluateDecision(0.35f, 0.40f, base_cfg, &s) == false, "margin (0.35,0.40) -> false (floor)");
+        CHECK(kouki::EvaluateDecision(0.0f, 1.0f, base_cfg, &s) == false, "margin (0,1) -> false");
+        CHECK(kouki::EvaluateDecision(1.0f, 0.64f, base_cfg, &s) == false, "margin floor rejects 0.64");
+    }
+
+    // 5. DYNAMIC_THRESHOLD (floor 0.65, k 2.0, base 0.80, min 0.70, max 0.92)
+    {
+        base_cfg.mode = WAKE_DECISION_DYNAMIC;
+        base_cfg.dynamic_k = 2.0f;
+        base_cfg.dynamic_min = 0.70f;
+        base_cfg.dynamic_max = 0.92f;
+        float s = 0.0f;
+        CHECK(kouki::EvaluateDecision(1.0f, 1.0f, base_cfg, &s) == true, "dynamic (1,1) -> true");
+        CHECK(s >= 0.699f && s <= 0.701f, "dynamic (1,1) clamp to min 0.70");
+
+        CHECK(kouki::EvaluateDecision(1.0f, 0.90f, base_cfg, &s) == true, "dynamic (1,0.9) -> true");
+        CHECK(kouki::EvaluateDecision(0.99f, 0.79f, base_cfg, &s) == true, "dynamic (0.99,0.79) -> true (0.79 >= 0.70)");
+        CHECK(kouki::EvaluateDecision(0.62f, 0.91f, base_cfg, &s) == true, "dynamic (0.62,0.91) -> true");
+        CHECK(kouki::EvaluateDecision(0.44f, 0.99f, base_cfg, &s) == true, "dynamic (0.44,0.99) -> true");
+        CHECK(kouki::EvaluateDecision(0.35f, 0.40f, base_cfg, &s) == false, "dynamic (0.35,0.40) -> false (floor)");
+        CHECK(kouki::EvaluateDecision(0.0f, 1.0f, base_cfg, &s) == false, "dynamic (0,1) -> false (p1 < invoke)");
+
+        kouki::EvaluateDecision(0.20f, 0.93f, base_cfg, &s);
+        CHECK(s >= 0.919f && s <= 0.921f, "dynamic clamp to max 0.92");
+    }
+}
+
+static void test_decision_modes_feed()
+{
+    std::printf("[TEST] 26. сквозной feed по модам: логирование и срабатывание (T129 П4)...\n");
+    reset_all();
+    CHECK(kouki_wake_init() == ESP_OK, "init -> ESP_OK");
+    wake_mock_advance_us(10500 * 1000);
+    kouki_wake_reset();
+
+    if (!kJudge) {
+        return;
+    }
+
+    // 1. MULTIPLICATIVE: L1=0.62, L2=0.91 -> score=0.564 >= 0.55 -> хит
+    {
+        kouki::WakeDecisionConfig cfg = kouki::wake().decision_config();
+        cfg.mode = WAKE_DECISION_MULTIPLICATIVE;
+        cfg.combo_threshold = 0.55f;
+        cfg.th_l1_invoke = 0.35f;
+        cfg.th_l2_floor = 0.65f;
+        kouki::wake().host_set_decision_config(cfg);
+
+        kouki::wake().host_set_judge_mock(true, 0.62f, 0.91f);
+        kouki_test_log_clear();
+        const std::vector<int16_t> pcm = make_loud(samples_for_steps(2), 3000);
+        CHECK(feed_chunks(pcm) == 1, "mult хит при p1=0.62, p2=0.91");
+        CHECK(kouki_test_log_contains("wake подтверждён (mode=mult, l1=0.62, l2=0.91, score=0.564)"),
+              "лог подтверждения mult с score 0.564");
+
+        // Отказ: L1=0.62, L2=0.70 -> score=0.434 < 0.55
+        wake_mock_advance_us(1000 * 1000);
+        kouki_wake_reset();
+        kouki::wake().host_set_judge_mock(true, 0.62f, 0.70f);
+        kouki_test_log_clear();
+        CHECK(feed_chunks(pcm) == 0, "mult отказ при score < 0.55");
+        CHECK(kouki_test_log_contains("судья отклонил кандидата (mode=mult, l1=0.62, l2=0.70, score=0.434)"),
+              "лог отклонения mult с score 0.434");
+    }
+
+    // 2. ADDITIVE: L1=0.44, L2=0.99 -> score=1.430 >= 1.35 -> хит
+    {
+        kouki::WakeDecisionConfig cfg = kouki::wake().decision_config();
+        cfg.mode = WAKE_DECISION_ADDITIVE;
+        cfg.combo_threshold = 1.35f;
+        cfg.th_l1_invoke = 0.35f;
+        cfg.th_l2_floor = 0.65f;
+        kouki::wake().host_set_decision_config(cfg);
+
+        wake_mock_advance_us(1000 * 1000);
+        kouki_wake_reset();
+        kouki::wake().host_set_judge_mock(true, 0.44f, 0.99f);
+        kouki_test_log_clear();
+        const std::vector<int16_t> pcm = make_loud(samples_for_steps(2), 3000);
+        CHECK(feed_chunks(pcm) == 1, "additive хит при p1=0.44, p2=0.99");
+        CHECK(kouki_test_log_contains("wake подтверждён (mode=additive, l1=0.44, l2=0.99, score=1.430)"),
+              "лог подтверждения additive с score 1.430");
+    }
+
+    // 3. HARD_CASCADE: байт-в-байт совпадение со старым форматом
+    {
+        kouki::WakeDecisionConfig cfg = kouki::wake().decision_config();
+        cfg.mode = WAKE_DECISION_HARD_CASCADE;
+        cfg.th_l1_nom = 0.45f;
+        cfg.th_l2_nom = 0.80f;
+        kouki::wake().host_set_decision_config(cfg);
+
+        wake_mock_advance_us(1000 * 1000);
+        kouki_wake_reset();
+        kouki::wake().host_set_judge_mock(true, 0.80f, 0.95f);
+        kouki_test_log_clear();
+        const std::vector<int16_t> pcm = make_loud(samples_for_steps(2), 3000);
+        CHECK(feed_chunks(pcm) == 1, "cascade хит");
+        CHECK(kouki_test_log_contains("wake подтверждён (l1=0.80, l2=0.95)"),
+              "cascade лог без префикса mode=");
+
+        wake_mock_advance_us(1000 * 1000);
+        kouki_wake_reset();
+        kouki::wake().host_set_judge_mock(true, 0.80f, 0.60f);
+        kouki_test_log_clear();
+        CHECK(feed_chunks(pcm) == 0, "cascade отказ");
+        CHECK(kouki_test_log_contains("судья отклонил кандидата (l1=0.80, l2=0.60)"),
+              "cascade лог отклонения без префикса mode=");
+    }
+}
+
+static void test_nvs_mode_fallback()
+{
+    std::printf("[TEST] 27. выбор режима из NVS и авто-откат при мусоре (T129 П4)...\n");
+    if (!kJudge) {
+        return;
+    }
+
+    // NVS 255 -> auto
+    {
+        reset_all(true, 65, 255);
+        kouki_test_log_clear();
+        CHECK(kouki_wake_init() == ESP_OK, "init -> ESP_OK");
+        CHECK(kouki_test_log_contains("wake: режим auto -> "), "NVS 255 даёт режим auto");
+    }
+
+    // NVS 2 -> multiplicative
+    {
+        reset_all(true, 65, 2, 55);
+        kouki_test_log_clear();
+        CHECK(kouki_wake_init() == ESP_OK, "init -> ESP_OK");
+        CHECK(kouki_test_log_contains("wake: режим nvs -> multiplicative (combo 0.55, floor 0.65)"),
+              "NVS 2 даёт режим multiplicative с combo 0.55");
+        CHECK(kouki::wake().decision_config().mode == WAKE_DECISION_MULTIPLICATIVE, "эффективная мода = mult");
+    }
+
+    // NVS мусор 99 -> warning и fallback на auto
+    {
+        reset_all(true, 65);
+        nvs_mock_seed_u8(kNs, "wake_mode", 99);
+        CHECK(kouki_config_init() == ESP_OK, "config init");
+        kouki_test_log_clear();
+        CHECK(kouki_wake_init() == ESP_OK, "init -> ESP_OK");
+        CHECK(kouki_test_log_contains("некорректный wake_mode в NVS (99), откат на auto"),
+              "мусорный wake_mode логирует warning");
+        CHECK(kouki_test_log_contains("wake: режим auto -> "), "откат на auto в логе");
+    }
+}
+
 // --------------------------------------------------- ASR-подтверждение ------
 
 static void test_matches()
@@ -1117,6 +1335,7 @@ int main()
     test_verify_outcomes();
     test_verify_failures();
     test_facade();
+    test_decision_truth_table();
 
     /* Двухуровневые кейсы — в конце: они подменяют вероятности хуком, и хотя
      * каждый начинается с reset_all()/init(), так проще видеть в выводе, что
@@ -1126,6 +1345,8 @@ int main()
     test_judge_confirms_candidate();
     test_judge_threshold_from_nvs();
     test_judge_reduce_to_l1();
+    test_decision_modes_feed();
+    test_nvs_mode_fallback();
 
     std::printf("=== Wake (%s): %d проверок PASS ===\n", kJudge ? "два уровня" : "один уровень", g_checks);
     return 0;

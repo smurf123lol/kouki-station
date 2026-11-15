@@ -17,6 +17,45 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#ifndef WAKE_DECISION_MODE_T_DEFINED
+#define WAKE_DECISION_MODE_T_DEFINED
+typedef enum {
+    WAKE_DECISION_HARD_CASCADE   = 0,
+    WAKE_DECISION_ADDITIVE       = 1,
+    WAKE_DECISION_MULTIPLICATIVE = 2,
+    WAKE_DECISION_MARGIN_RATIO   = 3,
+    WAKE_DECISION_DYNAMIC        = 4
+} wake_decision_mode_t;
+#endif
+
+#ifndef WAKE_CONFIG_DECISION_MODE
+#define WAKE_CONFIG_DECISION_MODE  WAKE_DECISION_HARD_CASCADE
+#endif
+#ifndef WAKE_CONFIG_TH_L1_INVOKE
+#define WAKE_CONFIG_TH_L1_INVOKE   0.35f  /* порог вызова L2 */
+#endif
+#ifndef WAKE_CONFIG_TH_L1_NOM
+#define WAKE_CONFIG_TH_L1_NOM      0.45f  /* номинал L1 */
+#endif
+#ifndef WAKE_CONFIG_TH_L2_FLOOR
+#define WAKE_CONFIG_TH_L2_FLOOR    0.65f  /* санитарный минимум L2 */
+#endif
+#ifndef WAKE_CONFIG_TH_L2_NOM
+#define WAKE_CONFIG_TH_L2_NOM      0.80f  /* номинал L2 */
+#endif
+#ifndef WAKE_CONFIG_COMBO_THRESHOLD
+#define WAKE_CONFIG_COMBO_THRESHOLD 0.55f /* для additive/mult/margin */
+#endif
+#ifndef WAKE_CONFIG_DYNAMIC_K
+#define WAKE_CONFIG_DYNAMIC_K      2.0f
+#endif
+#ifndef WAKE_CONFIG_DYNAMIC_MIN
+#define WAKE_CONFIG_DYNAMIC_MIN    0.70f
+#endif
+#ifndef WAKE_CONFIG_DYNAMIC_MAX
+#define WAKE_CONFIG_DYNAMIC_MAX    0.92f
+#endif
+
 #define WAKE_L2_MODEL_LEN        11616
 #define WAKE_L2_MODEL_PARAMS     11761
 #define WAKE_L2_MODEL_FRAMES     148

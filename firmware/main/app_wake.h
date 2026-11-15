@@ -66,6 +66,11 @@ void kouki_wake_preroll_clear(void);
  */
 bool kouki_wake_feed(const int16_t *pcm, int samples);
 
+/**
+ * @brief Печатает сводку режима wake-word (wake_mode, wake_combo_th, wake_floor) в stdout.
+ */
+void kouki_wake_print_mode_diag(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -8,6 +8,7 @@
 // C-совместимый заголовок фасада: подписи kouki_wake_* и типы из app_wake.h
 // остаются общими для C- и C++-модулей.
 #include "app_wake.h"
+#include "app_config.h"
 
 // FreeRTOS.h обязан идти раньше semphr.h — то же требование, что в
 // IDF-заголовках: иначе semphr.h не находит portMAX_DELAY/TickType_t.
@@ -20,6 +21,32 @@ namespace kouki {
 
 class Config;
 class Http;
+
+/**
+ * Режимы принятия решений детектора кодового слова (T129).
+ */
+using WakeDecisionMode = wake_decision_mode_t;
+
+/**
+ * Параметры решающего правила детектора кодового слова (T129).
+ */
+struct WakeDecisionConfig {
+    WakeDecisionMode mode = WAKE_DECISION_HARD_CASCADE;
+    float th_l1_invoke = 0.35f;
+    float th_l1_nom = 0.45f;
+    float th_l2_floor = 0.65f;
+    float th_l2_nom = 0.80f;
+    float combo_threshold = 0.55f;
+    float dynamic_k = 2.0f;
+    float dynamic_min = 0.70f;
+    float dynamic_max = 0.92f;
+};
+
+/** Имя режима принятия решений (cascade, additive, mult, margin, dynamic). */
+const char *wake_decision_mode_name(WakeDecisionMode mode);
+
+/** Вычисляет итоговое решение детектора по вероятностям L1 и L2. */
+bool EvaluateDecision(float p1, float p2, const WakeDecisionConfig &cfg, float *out_score = nullptr);
 
 /**
  * Детектор кодового слова «эй гин» (T121 П9).
@@ -119,6 +146,9 @@ public:
     /** Очищает кольцо предзаписи (например, после ложного хита). */
     void preroll_clear();
 
+    /** Конфигурация решающего правила wake-word (T129). */
+    const WakeDecisionConfig &decision_config() const { return m_decision_cfg; }
+
     /**
      * Проверяет чанк PCM 16 кГц/моно: копит шаги по 160 сэмплов, каждые
      * 100 мс прогоняет инференс и требует двух подряд хитов выше порога.
@@ -142,6 +172,8 @@ public:
      * порога. Счётчики вызовов при этом честные.
      */
     void host_set_judge_mock(bool enabled, float l1_prob, float l2_prob);
+    /** Подмена конфигурации решения для хост-тестов (T129). */
+    void host_set_decision_config(const WakeDecisionConfig &cfg) { m_decision_cfg = cfg; }
     /** Сколько раз за прогон реально звали wake_l1_infer() (уровень 1). */
     int host_judge_l1_calls() const { return m_host_l1_calls; }
     /** Сколько раз за прогон реально звали wake_l2_infer() (судья). */
@@ -238,6 +270,7 @@ private:
      * раз в сутки и вытеснила бы из журнала всё остальное.
      */
     bool m_judge_warned = false;
+    WakeDecisionConfig m_decision_cfg{};
     int m_step_counter = 0;
     int m_frames_collected = 0;
     int16_t m_frame_peak[kModelFrames]{};
