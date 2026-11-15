@@ -162,6 +162,7 @@ const char *wake_decision_mode_name(WakeDecisionMode mode)
     case WAKE_DECISION_MULTIPLICATIVE: return "mult";
     case WAKE_DECISION_MARGIN_RATIO:   return "margin";
     case WAKE_DECISION_DYNAMIC:        return "dynamic";
+    case WAKE_DECISION_LOGIT_BONUS:    return "logit_bonus";
     default:                           return "unknown";
     }
 }
@@ -229,6 +230,33 @@ bool EvaluateDecision(float p1, float p2, const WakeDecisionConfig &cfg, float *
         }
         return (p2 >= dyn_th);
     }
+    case WAKE_DECISION_LOGIT_BONUS: {
+        if (p2 < cfg.th_l2_floor) {
+            if (out_score) {
+                *out_score = p2;
+            }
+            return false;
+        }
+        float z1 = (p1 <= 1e-6f) ? -13.8155f : ((p1 >= 1.0f - 1e-6f) ? 13.8155f : logf(p1 / (1.0f - p1)));
+        if (z1 < cfg.tau1) {
+            if (out_score) {
+                *out_score = p2;
+            }
+            return false;
+        }
+        float z2 = (p2 <= 1e-6f) ? -13.8155f : ((p2 >= 1.0f - 1e-6f) ? 13.8155f : logf(p2 / (1.0f - p2)));
+        float excess = z1 - cfg.tau1;
+        if (excess < 0.0f) {
+            excess = 0.0f;
+        }
+        float s_logit = z2 + cfg.alpha * excess;
+        bool det = (s_logit >= cfg.tau2);
+        float score = (s_logit >= 13.8155f) ? 1.0f : ((s_logit <= -13.8155f) ? 0.0f : (1.0f / (1.0f + expf(-s_logit))));
+        if (out_score) {
+            *out_score = score;
+        }
+        return det;
+    }
     default:
         if (out_score) {
             *out_score = 0.0f;
@@ -272,15 +300,37 @@ void Wake::unlock_state()
     }
 }
 
+static void normalize_mel_slice(const float *src, float *dst)
+{
+    float sum = 0.0f;
+    float sq_sum = 0.0f;
+    for (int c = 0; c < Wake::kTotalCells; c++) {
+        float v = src[c];
+        sum += v;
+        sq_sum += v * v;
+    }
+    float mean = sum / (float)Wake::kTotalCells;
+    float var = (sq_sum / (float)Wake::kTotalCells) - (mean * mean);
+    float std = sqrtf((var > 1e-6f) ? var : 1e-6f);
+
+    for (int c = 0; c < Wake::kTotalCells; c++) {
+        dst[c] = (src[c] - mean) / std;
+    }
+}
+
 void Wake::reset_locked()
 {
     m_step_buf_len = 0;
     m_step_counter = 0;
     m_consecutive_hits = 0;
+    m_l1_hits_mask = 0;
+    m_pending_l2 = false;
+    m_pending_l2_frames_left = 0;
+    m_trigger_l1_prob = 0.0f;
     m_step_peak = 0;
     m_frames_collected = 0;
     if (m_spectrogram) {
-        for (int c = 0; c < kTotalCells; c++) {
+        for (int c = 0; c < kTotalHistoryCells; c++) {
             m_spectrogram[c] = kSilenceMelLog;
         }
     }
@@ -344,19 +394,19 @@ esp_err_t Wake::init()
     memset(m_pcm_window, 0, sizeof(m_pcm_window));
     m_step_buf_len = 0;
 
-    /* Аллокация буфера спектрограммы (23.6 КБ) в PSRAM или куче */
-    m_spectrogram = (float *)heap_caps_malloc(kTotalCells * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    /* Аллокация буфера спектрограммы (24.6 КБ) в PSRAM или куче */
+    m_spectrogram = (float *)heap_caps_malloc(kTotalHistoryCells * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!m_spectrogram) {
-        m_spectrogram = (float *)heap_caps_malloc(kTotalCells * sizeof(float), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        m_spectrogram = (float *)heap_caps_malloc(kTotalHistoryCells * sizeof(float), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
     if (!m_spectrogram) {
-        ESP_LOGE(TAG, "не удалось выделить память под буфер спектрограммы (%u байт)", (unsigned)(kTotalCells * sizeof(float)));
+        ESP_LOGE(TAG, "не удалось выделить память под буфер спектрограммы (%u байт)", (unsigned)(kTotalHistoryCells * sizeof(float)));
         dl_rfft_f32_deinit(m_fft);
         m_fft = nullptr;
         unlock_state();
         return ESP_ERR_NO_MEM;
     }
-    for (int c = 0; c < kTotalCells; c++) {
+    for (int c = 0; c < kTotalHistoryCells; c++) {
         m_spectrogram[c] = kSilenceMelLog;
     }
     memset(m_frame_peak, 0, sizeof(m_frame_peak));
@@ -426,12 +476,17 @@ esp_err_t Wake::init()
     m_step_counter = 0;
     m_frames_collected = 0;
     m_consecutive_hits = 0;
+    m_l1_hits_mask = 0;
+    m_pending_l2 = false;
+    m_pending_l2_frames_left = 0;
+    m_trigger_l1_prob = 0.0f;
     m_judge_warned = false;
 #ifndef ESP_PLATFORM
     /* Счётчики вызовов судьи — наблюдаемая величина стенда: сбрасываем вместе
      * с состоянием, чтобы «L1 ниже порога → L2 не звали» мерялось от init. */
     m_host_l1_calls = 0;
     m_host_l2_calls = 0;
+    m_host_l2_runs = 0;
 #endif
     m_initialized = true;
     m_ready.store(true, std::memory_order_release);
@@ -451,9 +506,12 @@ esp_err_t Wake::init()
     m_decision_cfg.dynamic_k = WAKE_CONFIG_DYNAMIC_K;
     m_decision_cfg.dynamic_min = WAKE_CONFIG_DYNAMIC_MIN;
     m_decision_cfg.dynamic_max = WAKE_CONFIG_DYNAMIC_MAX;
+    m_decision_cfg.tau1 = WAKE_CONFIG_TAU1;
+    m_decision_cfg.tau2 = WAKE_CONFIG_TAU2;
+    m_decision_cfg.alpha = WAKE_CONFIG_ALPHA;
 
     const uint8_t nvs_mode = m_config.wake_mode_nvs();
-    if (nvs_mode <= 4) {
+    if (nvs_mode <= 5) {
         m_decision_cfg.mode = (WakeDecisionMode)nvs_mode;
     } else if (nvs_mode != 255) {
         ESP_LOGW(TAG, "некорректный wake_mode в NVS (%u), откат на auto", (unsigned)nvs_mode);
@@ -468,12 +526,13 @@ esp_err_t Wake::init()
         }
     }
 
-    const char *source_str = (nvs_mode == 255 || nvs_mode > 4) ? "auto" : "nvs";
+    const char *source_str = (nvs_mode == 255 || nvs_mode > 5) ? "auto" : "nvs";
     const char *mode_full = (m_decision_cfg.mode == WAKE_DECISION_HARD_CASCADE) ? "cascade" :
                             (m_decision_cfg.mode == WAKE_DECISION_ADDITIVE) ? "additive" :
                             (m_decision_cfg.mode == WAKE_DECISION_MULTIPLICATIVE) ? "multiplicative" :
                             (m_decision_cfg.mode == WAKE_DECISION_MARGIN_RATIO) ? "margin" :
-                            (m_decision_cfg.mode == WAKE_DECISION_DYNAMIC) ? "dynamic" : "unknown";
+                            (m_decision_cfg.mode == WAKE_DECISION_DYNAMIC) ? "dynamic" :
+                            (m_decision_cfg.mode == WAKE_DECISION_LOGIT_BONUS) ? "logit_bonus" : "unknown";
 
     unlock_state();
     ESP_LOGI(TAG, "детектор «эй гин» готов: два уровня INT8 (l1 %u байт, l2 %u байт), "
@@ -641,8 +700,8 @@ void Wake::process_frame()
 
     /* Сдвиг матрицы спектрограммы на 1 фрейм влево */
     memmove(m_spectrogram, m_spectrogram + kMelBins,
-            (kModelFrames - 1) * kMelBins * sizeof(float));
-    memcpy(m_spectrogram + (kModelFrames - 1) * kMelBins,
+            (kHistoryFrames - 1) * kMelBins * sizeof(float));
+    memcpy(m_spectrogram + (kHistoryFrames - 1) * kMelBins,
            log_mel, kMelBins * sizeof(float));
 }
 
@@ -716,8 +775,8 @@ bool Wake::feed(const int16_t *pcm, int samples)
             m_step_buf_len = 0;
 
             /* Сохраняем пиковую амплитуду за шаг 160 сэмплов */
-            memmove(m_frame_peak, m_frame_peak + 1, (kModelFrames - 1) * sizeof(int16_t));
-            m_frame_peak[kModelFrames - 1] = m_step_peak;
+            memmove(m_frame_peak, m_frame_peak + 1, (kHistoryFrames - 1) * sizeof(int16_t));
+            m_frame_peak[kHistoryFrames - 1] = m_step_peak;
             m_step_peak = 0;
 
             /* Блочный сдвиг окна PCM на FRAME_STEP сэмплов */
@@ -725,9 +784,77 @@ bool Wake::feed(const int16_t *pcm, int samples)
             memcpy(m_pcm_window + (kFrameLen - kFrameStep), m_step_buf, kFrameStep * sizeof(float));
 
             process_frame();
-            if (m_frames_collected < kModelFrames) {
+            if (m_frames_collected < kHistoryFrames) {
                 m_frames_collected++;
             }
+
+#if defined(CONFIG_KOUKI_WAKE_JUDGE_ENABLED)
+            /* Если взведено ожидание +3 кадров для multi-offset L2: */
+            if (m_pending_l2) {
+                m_pending_l2_frames_left--;
+                if (m_pending_l2_frames_left > 0) {
+                    continue;
+                }
+
+                /* Ожидание +3 кадров (30 мс) завершено!
+                 * Прогоняем L2 по 3 окнам:
+                 * - смещение -3 кадра (начало на фрейме 0)
+                 * - смещение  0 кадров (начало на фрейме 3)
+                 * - смещение +3 кадра (начало на фрейме 6) */
+                float p2_max = 0.0f;
+#ifndef ESP_PLATFORM
+                m_host_l2_calls++;
+#endif
+                for (int off = 0; off < 3; off++) {
+                    const float *slice = m_spectrogram + (off * 3) * kMelBins;
+                    normalize_mel_slice(slice, m_norm_spec);
+                    float p2 = wake_l2_infer(m_norm_spec, m_infer_arena);
+#ifndef ESP_PLATFORM
+                    m_host_l2_runs++;
+                    if (m_host_mock) {
+                        p2 = m_host_l2_prob;
+                    }
+#endif
+                    if (p2 > p2_max) {
+                        p2_max = p2;
+                    }
+                }
+
+                float score = 0.0f;
+                const bool decision = EvaluateDecision(m_trigger_l1_prob, p2_max, m_decision_cfg, &score);
+
+                const float l1_logged = m_trigger_l1_prob;
+                if (decision) {
+                    m_consecutive_hits = 0;
+                    m_l1_hits_mask = 0;
+                    m_pending_l2 = false;
+                    reset_locked();
+                    if (esp_timer_get_time() >= m_mute_until_us.load(std::memory_order_acquire)) {
+                        if (m_decision_cfg.mode == WAKE_DECISION_HARD_CASCADE) {
+                            ESP_LOGI(TAG, "wake подтверждён (l1=%.2f, l2=%.2f)", (double)l1_logged, (double)p2_max);
+                        } else {
+                            ESP_LOGI(TAG, "wake подтверждён (mode=%s, l1=%.2f, l2=%.2f, score=%.3f)",
+                                     wake_decision_mode_name(m_decision_cfg.mode),
+                                     (double)l1_logged, (double)p2_max, (double)score);
+                        }
+                        detected = true;
+                    }
+                } else {
+                    m_consecutive_hits = 0;
+                    m_l1_hits_mask = 0;
+                    m_pending_l2 = false;
+                    if (m_decision_cfg.mode == WAKE_DECISION_HARD_CASCADE) {
+                        ESP_LOGI(TAG, "судья отклонил кандидата (l1=%.2f, l2=%.2f)", (double)l1_logged, (double)p2_max);
+                    } else {
+                        ESP_LOGI(TAG, "судья отклонил кандидата (mode=%s, l1=%.2f, l2=%.2f, score=%.3f)",
+                                 wake_decision_mode_name(m_decision_cfg.mode),
+                                 (double)l1_logged, (double)p2_max, (double)score);
+                    }
+                }
+                continue;
+            }
+#endif
+
             m_step_counter++;
 
             /* Инференс каждые 10 фреймов (каждые 100 мс) для более отзывчивой реакции */
@@ -737,12 +864,13 @@ bool Wake::feed(const int16_t *pcm, int samples)
                 /* Не запускаем инференс первые 30 фреймов (300 мс) после сброса */
                 if (m_frames_collected < 30) {
                     m_consecutive_hits = 0;
+                    m_l1_hits_mask = 0;
                     continue;
                 }
 
                 /* Энергетический фильтр: отсекает аппаратный ноль и глубокую тишину */
                 int16_t window_max = 0;
-                for (int f = 0; f < kModelFrames; f++) {
+                for (int f = 0; f < kHistoryFrames; f++) {
                     if (m_frame_peak[f] > window_max) {
                         window_max = m_frame_peak[f];
                     }
@@ -750,30 +878,19 @@ bool Wake::feed(const int16_t *pcm, int samples)
 
                 if (window_max < 500) {
                     m_consecutive_hits = 0;
+                    m_l1_hits_mask = 0;
                     continue;
                 }
 
-                /* Стандартизация спектрограммы (mean 0, std 1) */
-                float sum = 0.0f;
-                float sq_sum = 0.0f;
-                for (int c = 0; c < kTotalCells; c++) {
-                    float v = m_spectrogram[c];
-                    sum += v;
-                    sq_sum += v * v;
-                }
-                float mean = sum / (float)kTotalCells;
-                float var = (sq_sum / (float)kTotalCells) - (mean * mean);
-                float std = sqrtf((var > 1e-6f) ? var : 1e-6f);
-
-                for (int c = 0; c < kTotalCells; c++) {
-                    m_norm_spec[c] = (m_spectrogram[c] - mean) / std;
-                }
+                /* Стандартизация спектрограммы самого свежего окна 148x40 (смещение +6 в буфере 154) */
+                const float *latest_window = m_spectrogram + (kHistoryFrames - kModelFrames) * kMelBins;
+                normalize_mel_slice(latest_window, m_norm_spec);
 
 #if defined(CONFIG_KOUKI_WAKE_JUDGE_ENABLED)
                 /* Уровень 1: лёгкий детектор движения на огрублённом окне
                  * 74x20. Считается на КАЖДОМ инференсном шаге (100 мс) —
                  * второй проход по PCM не нужен, спектрограмма уже готова.
-                 * Ниже порога L1 кандидата нет: счётчик «два подряд» сбрасываем
+                 * Ниже порога L1 кандидата нет: сглаживание сбрасываем
                  * и судью не зовём вообще. */
                 /* Fail-closed (спека §7/§9): без арены L1 судья немой, и
                  * пропускать wake нельзя. Проверяем ДО reduce_to_l1(): без
@@ -782,6 +899,7 @@ bool Wake::feed(const int16_t *pcm, int samples)
                  * каждые 100 мс забил бы журнал на сутки вперёд. */
                 if (!m_judge_ok || !m_l1_spec) {
                     m_consecutive_hits = 0;
+                    m_l1_hits_mask = 0;
                     if (!m_judge_warned) {
                         m_judge_warned = true;
                         ESP_LOGW(TAG, "судья недоступен — кандидаты отклоняются (fail-closed)");
@@ -801,54 +919,21 @@ bool Wake::feed(const int16_t *pcm, int samples)
                 const float invoke_th = (m_decision_cfg.mode == WAKE_DECISION_HARD_CASCADE)
                                             ? m_decision_cfg.th_l1_nom
                                             : m_decision_cfg.th_l1_invoke;
-                if (l1_prob < invoke_th) {
-                    m_consecutive_hits = 0;
+                bool hit = (l1_prob >= invoke_th);
+                m_l1_hits_mask = ((m_l1_hits_mask << 1) | (hit ? 1 : 0)) & 0x07;
+                int hits_count = ((m_l1_hits_mask & 1) ? 1 : 0) +
+                                 ((m_l1_hits_mask & 2) ? 1 : 0) +
+                                 ((m_l1_hits_mask & 4) ? 1 : 0);
+
+                if (hits_count < 2) {
                     continue;
                 }
 
-                m_consecutive_hits++;
-                if (m_consecutive_hits < 2) {
-                    continue;
-                }
-
-                /* Два хита L1 подряд — кандидат. Судья L2 получает ТО ЖЕ окно
-                 * m_norm_spec 148x40, на котором только что сработал L1. */
-                float l2_prob = wake_l2_infer(m_norm_spec, m_infer_arena);
-#ifndef ESP_PLATFORM
-                m_host_l2_calls++;
-                if (m_host_mock) {
-                    l2_prob = m_host_l2_prob;
-                }
-#endif
-                float score = 0.0f;
-                const bool decision = EvaluateDecision(l1_prob, l2_prob, m_decision_cfg, &score);
-
-                if (decision) {
-                    m_consecutive_hits = 0;
-                    reset_locked();
-                    if (esp_timer_get_time() >= m_mute_until_us.load(std::memory_order_acquire)) {
-                        if (m_decision_cfg.mode == WAKE_DECISION_HARD_CASCADE) {
-                            ESP_LOGI(TAG, "wake подтверждён (l1=%.2f, l2=%.2f)", (double)l1_prob, (double)l2_prob);
-                        } else {
-                            ESP_LOGI(TAG, "wake подтверждён (mode=%s, l1=%.2f, l2=%.2f, score=%.3f)",
-                                     wake_decision_mode_name(m_decision_cfg.mode),
-                                     (double)l1_prob, (double)l2_prob, (double)score);
-                        }
-                        detected = true;
-                    }
-                } else {
-                    /* Тихий отказ: ни тона, ни записи, ни влияния на FSM.
-                     * Preroll НЕ чистим — станция продолжает слушать, и начало
-                     * следующей фразы не должно пропасть. */
-                    m_consecutive_hits = 0;
-                    if (m_decision_cfg.mode == WAKE_DECISION_HARD_CASCADE) {
-                        ESP_LOGI(TAG, "судья отклонил кандидата (l1=%.2f, l2=%.2f)", (double)l1_prob, (double)l2_prob);
-                    } else {
-                        ESP_LOGI(TAG, "судья отклонил кандидата (mode=%s, l1=%.2f, l2=%.2f, score=%.3f)",
-                                 wake_decision_mode_name(m_decision_cfg.mode),
-                                 (double)l1_prob, (double)l2_prob, (double)score);
-                    }
-                }
+                /* Сглаживание L1 («2 из 3 кадров»): кандидат обнаружен!
+                 * Взводим ожидание +3 кадров для запуска multi-offset L2. */
+                m_pending_l2 = true;
+                m_pending_l2_frames_left = 3;
+                m_trigger_l1_prob = l1_prob;
 #else
                 float prob = wake_model_ey_gin_infer(m_norm_spec, m_infer_arena);
 

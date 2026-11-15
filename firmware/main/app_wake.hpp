@@ -40,9 +40,12 @@ struct WakeDecisionConfig {
     float dynamic_k = 2.0f;
     float dynamic_min = 0.70f;
     float dynamic_max = 0.92f;
+    float tau1 = -0.62f;
+    float tau2 = 1.386f;
+    float alpha = 0.30f;
 };
 
-/** Имя режима принятия решений (cascade, additive, mult, margin, dynamic). */
+/** Имя режима принятия решений (cascade, additive, mult, margin, dynamic, logit_bonus). */
 const char *wake_decision_mode_name(WakeDecisionMode mode);
 
 /** Вычисляет итоговое решение детектора по вероятностям L1 и L2. */
@@ -89,6 +92,10 @@ public:
      * .hpp оставался лёгким для потребителей.
      */
     static constexpr int kModelFrames = 148;
+    static constexpr int kOffsetRadius = 3;
+    static constexpr int kHistoryFrames = kModelFrames + 2 * kOffsetRadius;  // 154
+    static constexpr int kTotalHistoryCells = kHistoryFrames * kMelBins;     // 154 * 40 = 6160
+    static constexpr int kTotalCells = kModelFrames * kMelBins;              // 148 * 40 = 5920
     /**
      * Огрублённое окно уровня 1 (T112 §1): mel-бины попарным средним 40→20,
      * кадры попарным средним 148→74. Значения обязаны совпадать с
@@ -178,6 +185,8 @@ public:
     int host_judge_l1_calls() const { return m_host_l1_calls; }
     /** Сколько раз за прогон реально звали wake_l2_infer() (судья). */
     int host_judge_l2_calls() const { return m_host_l2_calls; }
+    /** Сколько раз за прогон реально считались отдельные смещения L2 (multi-offset). */
+    int host_judge_l2_runs() const { return m_host_l2_runs; }
     /** true, если арена L1 выделена и судья может считать. */
     bool host_judge_ready() const { return m_judge_ok && m_l1_spec != nullptr; }
     /** Последняя посчитанная нормированная спектрограмма 148x40 (или nullptr). */
@@ -273,9 +282,13 @@ private:
     WakeDecisionConfig m_decision_cfg{};
     int m_step_counter = 0;
     int m_frames_collected = 0;
-    int16_t m_frame_peak[kModelFrames]{};
+    int16_t m_frame_peak[kHistoryFrames]{};
     int16_t m_step_peak = 0;
     int m_consecutive_hits = 0;
+    uint8_t m_l1_hits_mask = 0;
+    bool m_pending_l2 = false;
+    int m_pending_l2_frames_left = 0;
+    float m_trigger_l1_prob = 0.0f;
 
 #ifndef ESP_PLATFORM
     /* Подмена вероятностей L1/L2 для host-стенда (см. host_set_judge_mock). */
@@ -284,6 +297,7 @@ private:
     float m_host_l2_prob = 0.0f;
     int m_host_l1_calls = 0;
     int m_host_l2_calls = 0;
+    int m_host_l2_runs = 0;
 #endif
 
     /*

@@ -448,7 +448,7 @@ uint8_t Config::wake_mode_nvs() const
 
 esp_err_t Config::set_wake_mode_nvs(uint8_t mode)
 {
-    if (mode > 4 && mode != 255) {
+    if (mode > 5 && mode != 255) {
         return ESP_ERR_INVALID_ARG;
     }
     m_wake_mode.store(mode, std::memory_order_release);

@@ -41,7 +41,8 @@ typedef enum {
     WAKE_DECISION_ADDITIVE       = 1,
     WAKE_DECISION_MULTIPLICATIVE = 2,
     WAKE_DECISION_MARGIN_RATIO   = 3,
-    WAKE_DECISION_DYNAMIC        = 4
+    WAKE_DECISION_DYNAMIC        = 4,
+    WAKE_DECISION_LOGIT_BONUS    = 5
 } wake_decision_mode_t;
 #endif
 

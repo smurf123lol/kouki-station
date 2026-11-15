@@ -269,7 +269,10 @@ CLIP_MAX_FRACTION = 0.05
 
 @dataclass
 class Item:
-    l1_confuser_target: ClassVar[float] = 0.50
+    l1_confuser_target: ClassVar[float] = 0.0
+    l1_confuser_weight: ClassVar[float] = 0.4
+    l1_easy_neg_weight: ClassVar[float] = 0.2
+    l2_easy_neg_weight: ClassVar[float] = 0.05
     path: str
     cls: str            # positive / negative / confuser
     base: str
@@ -289,11 +292,11 @@ class Item:
 
     @property
     def want_l1(self):
-        """Метка L1: «похоже на фонему слова» (T129 soft target для конфузеров).
+        """Метка L1: «похоже на фонему слова» (T130 soft target для конфузеров).
 
-        Конфузеры («гим», «дин», «джин») для L1 — такие же кандидаты, как само
-        слово, но с мягкой меткой (по умолчанию 0.50): задача первого уровня —
-        не пропустить похожее, но и не тянуть градиент на конфузере к 1.0.
+        Конфузеры («гим», «дин», «джин») для L1 обучаются с target в [0.0, 0.15]
+        (по умолчанию 0.0): разделение target и sample_weight устраняет искусственное
+        смещение калибровки логитов.
         """
         if self.cls == "positive":
             return 1.0
@@ -306,6 +309,24 @@ class Item:
     def want_l2(self):
         """Метка L2: слово против конфузера/негатива."""
         return 1.0 if self.cls == "positive" else 0.0
+
+    @property
+    def weight_l1(self):
+        """Вес выборки sample_weight для L1 (T130)."""
+        if self.cls == "positive":
+            return 1.0
+        elif self.cls == "confuser":
+            return float(self.l1_confuser_weight)
+        else:
+            return float(self.l1_easy_neg_weight)
+
+    @property
+    def weight_l2(self):
+        """Вес выборки sample_weight для L2 (T130)."""
+        if self.cls in ("positive", "confuser"):
+            return 1.0
+        else:
+            return float(self.l2_easy_neg_weight)
 
 
 def read_wav_int16(path):
@@ -860,6 +881,17 @@ class WakeNet(nn.Module):
     def __init__(self, arch):
         super().__init__()
         self.arch = arch
+
+        # T130: Проверка SIMD-выравнивания архитектуры L2 (каналы кратны 16 под Xtensa PIE 128-bit)
+        if arch.get("name") == "l2":
+            for idx, b in enumerate(arch["blocks"]):
+                if b["kind"] == "conv":
+                    assert b["oc"] % 16 == 0, f"L2 SIMD assert: block {idx} conv oc={b['oc']} не кратно 16"
+                else:
+                    assert b["dw"] % 16 == 0, f"L2 SIMD assert: block {idx} dwpw dw={b['dw']} не кратно 16"
+                    assert b["pw"] % 16 == 0, f"L2 SIMD assert: block {idx} dwpw pw={b['pw']} не кратно 16"
+            assert arch["fc1"] % 16 == 0, f"L2 SIMD assert: fc1={arch['fc1']} не кратно 16"
+
         self.blocks = nn.ModuleList()
         c_in = 1
         for b in arch["blocks"]:
@@ -908,6 +940,8 @@ class WindowSet:
     X_l2: np.ndarray = None
     y: np.ndarray = None          # метка L2: positive=1, confuser/negative=0
     y_l1: np.ndarray = None       # метка L1: positive+confuser=1, negative=0
+    w_l1: np.ndarray = None       # вес выборки L1 (T130)
+    w_l2: np.ndarray = None       # вес выборки L2 (T130)
     peaks: np.ndarray = None      # максимум |x| окна (энергогейт прошивки)
     groups: list = field(default_factory=list)
     meta: list = field(default_factory=list)
@@ -1025,7 +1059,7 @@ def build_windows(iterator, want_l1, want_l2, batch=128):
     Раньше обе модели учились на одном `y`, и L1 выучивался отсекать «гим»,
     хотя его задача — не пропустить похожее.
     """
-    X1, X2, y, y_l1, peaks, groups, meta = [], [], [], [], [], [], []
+    X1, X2, y, y_l1, w_l1, w_l2, peaks, groups, meta = [], [], [], [], [], [], [], [], []
     buf, buf_meta = [], []
 
     def flush():
@@ -1050,6 +1084,8 @@ def build_windows(iterator, want_l1, want_l2, batch=128):
                 meta.append((it2.path, off2))
                 y.append(it2.want_l2)
                 y_l1.append(it2.want_l1)
+                w_l1.append(it2.weight_l1)
+                w_l2.append(it2.weight_l2)
             peaks.extend(float(np.max(np.abs(w))) for w in buf)
             flush()
             buf_meta.clear()
@@ -1058,11 +1094,15 @@ def build_windows(iterator, want_l1, want_l2, batch=128):
         meta.append((it2.path, off2))
         y.append(it2.want_l2)
         y_l1.append(it2.want_l1)
+        w_l1.append(it2.weight_l1)
+        w_l2.append(it2.weight_l2)
     peaks.extend(float(np.max(np.abs(w))) for w in buf)
     flush()
 
     ws = WindowSet(y=np.array(y, dtype=np.float32),
                    y_l1=np.array(y_l1, dtype=np.float32),
+                   w_l1=np.array(w_l1, dtype=np.float32),
+                   w_l2=np.array(w_l2, dtype=np.float32),
                    peaks=np.array(peaks, dtype=np.float32),
                    groups=groups, meta=meta)
     ws.X_l1 = np.concatenate(X1, axis=0) if X1 else None
@@ -1101,6 +1141,10 @@ def mine_hard_negatives(model_l1, ws, th_hard=TH_HARD_DEFAULT, neg_cap=None, rng
     if isolate_l2:
         confusers = np.array([i for i in neg if ws.groups[i][0] == "confuser"], dtype=np.int64)
         bg_hard = np.array([i for i in neg if ws.groups[i][0] != "confuser" and p1[i] >= th_hard], dtype=np.int64)
+        if getattr(ws, "w_l2", None) is not None:
+            ws.w_l2 = ws.w_l2.copy()
+            if len(bg_hard):
+                ws.w_l2[bg_hard] = 1.0
         if neg_cap:
             cap_conf = int(neg_cap * 0.7)
             cap_hard = max(1, neg_cap - cap_conf)
@@ -1117,6 +1161,10 @@ def mine_hard_negatives(model_l1, ws, th_hard=TH_HARD_DEFAULT, neg_cap=None, rng
 
     hard = neg[p1[neg] >= th_hard]
     easy = neg[p1[neg] < th_hard]
+    if getattr(ws, "w_l2", None) is not None:
+        ws.w_l2 = ws.w_l2.copy()
+        if len(hard):
+            ws.w_l2[hard] = 1.0
     if neg_cap and len(hard) > neg_cap:
         hard = rng.choice(hard, size=neg_cap, replace=False) if rng is not None else hard[:neg_cap]
     easy_keep = np.zeros(0, dtype=np.int64)
@@ -1204,9 +1252,10 @@ def train_with_error_repeat(arch, ws, th_err, repeat, epochs, seed, verbose=True
 
 
 def cap_negatives(X, y, groups, cap, rng):
-    """Оставляет все позитивы (и конфузеры > 0) и случайную часть негативов (баланс классов)."""
-    pos = np.where(y > 0.0)[0]
-    neg = np.where(y == 0.0)[0]
+    """Оставляет все позитивы (и конфузеры) и случайную часть негативов (баланс классов)."""
+    is_pos_or_conf = np.array([g[0] in ("positive", "confuser") for g in groups])
+    pos = np.where(is_pos_or_conf)[0]
+    neg = np.where(~is_pos_or_conf)[0]
     if cap and len(neg) > cap:
         neg = rng.choice(neg, size=cap, replace=False)
     keep = np.concatenate([pos, neg])
@@ -1217,6 +1266,8 @@ def cap_negatives(X, y, groups, cap, rng):
 def subsample(ws, idx):
     out = WindowSet(y=ws.y[idx],
                     y_l1=ws.y_l1[idx] if ws.y_l1 is not None else None,
+                    w_l1=ws.w_l1[idx] if getattr(ws, "w_l1", None) is not None else None,
+                    w_l2=ws.w_l2[idx] if getattr(ws, "w_l2", None) is not None else None,
                     peaks=ws.peaks[idx] if ws.peaks is not None else None,
                     groups=[ws.groups[i] for i in idx],
                     meta=[ws.meta[i] for i in idx])
@@ -1255,37 +1306,41 @@ def configure_determinism(seed):
 def train_model(arch, ws, epochs, seed, lr=1e-3, batch=64, pos_weight=2.0, verbose=True):
     """Обучает одну модель. Метка берётся по уровню: L1 — `ws.y_l1`, L2 — `ws.y`.
 
-    Разные метки — суть двух уровней (§2 постановки): L1 учится «похоже на
-    фонему» (конфузеры для неё позитив), L2 — «это именно слово».
+    Разные метки и веса выборки (T130) — суть двух уровней (§2 постановки):
+    L1 учится «похоже на фонему» (конфузеры обучаются с target в [0.0, 0.15] и
+    sample_weight=0.4, фон 0.2), L2 — «это именно слово» (hard negatives 1.0, фон 0.05).
     """
     configure_determinism(seed)
     model = WakeNet(arch)
     X = torch.from_numpy(ws.X_l1 if arch["name"] == "l1" else ws.X_l2)
     if arch["name"] == "l1":
         labels = ws.y_l1 if ws.y_l1 is not None else ws.y
+        weights = ws.w_l1 if getattr(ws, "w_l1", None) is not None else np.ones(len(labels), dtype=np.float32)
     else:
         labels = ws.y
+        weights = ws.w_l2 if getattr(ws, "w_l2", None) is not None else np.ones(len(labels), dtype=np.float32)
     y = torch.from_numpy(np.asarray(labels, dtype=np.float32)).unsqueeze(1)
+    w = torch.from_numpy(np.asarray(weights, dtype=np.float32)).unsqueeze(1)
     n = len(y)
     perm = torch.randperm(n, generator=torch.Generator().manual_seed(seed))
-    X, y = X[perm], y[perm]
+    X, y, w = X[perm], y[perm], w[perm]
     n_val = max(1, int(n * 0.15))
-    X_tr, y_tr = X[n_val:], y[n_val:]
-    X_va, y_va = X[:n_val], y[:n_val]
+    X_tr, y_tr, w_tr = X[n_val:], y[n_val:], w[n_val:]
+    X_va, y_va, w_va = X[:n_val], y[:n_val], w[:n_val]
 
     opt = optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     sched = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
-    crit = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([pos_weight]))
+    crit = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([pos_weight]), reduction="none")
     loader = torch.utils.data.DataLoader(
-        torch.utils.data.TensorDataset(X_tr, y_tr), batch_size=batch, shuffle=True)
+        torch.utils.data.TensorDataset(X_tr, y_tr, w_tr), batch_size=batch, shuffle=True)
     hist = []
     best = (1e9, None)
     for ep in range(1, epochs + 1):
         model.train()
         total = 0.0
-        for bx, by in loader:
+        for bx, by, bw in loader:
             opt.zero_grad()
-            loss = crit(model(bx), by)
+            loss = (crit(model(bx), by) * bw).mean()
             loss.backward()
             opt.step()
             total += loss.item() * len(bx)
@@ -1293,7 +1348,7 @@ def train_model(arch, ws, epochs, seed, lr=1e-3, batch=64, pos_weight=2.0, verbo
         model.eval()
         with torch.no_grad():
             va_logits = model(X_va)
-            va_loss = crit(va_logits, y_va).item()
+            va_loss = (crit(va_logits, y_va) * w_va).mean().item()
             probs = torch.sigmoid(va_logits).squeeze(1).numpy()
         yv = y_va.squeeze(1).numpy()
         rec = float(np.mean(probs[yv >= 0.99] >= 0.5)) if np.any(yv >= 0.99) else 0.0
@@ -1471,7 +1526,8 @@ def gen_c_header(arch, layers, layout, name, decision_cfg=None):
             1: "WAKE_DECISION_ADDITIVE",
             2: "WAKE_DECISION_MULTIPLICATIVE",
             3: "WAKE_DECISION_MARGIN_RATIO",
-            4: "WAKE_DECISION_DYNAMIC"
+            4: "WAKE_DECISION_DYNAMIC",
+            5: "WAKE_DECISION_LOGIT_BONUS"
         }
         cfg = decision_cfg or {}
         cfg_mode = cfg.get("mode", 0)
@@ -1484,6 +1540,9 @@ def gen_c_header(arch, layers, layout, name, decision_cfg=None):
         cfg_dynamic_k = cfg.get("dynamic_k", 2.0)
         cfg_dynamic_min = cfg.get("dynamic_min", 0.70)
         cfg_dynamic_max = cfg.get("dynamic_max", 0.92)
+        cfg_tau1 = cfg.get("tau1", 0.0)
+        cfg_tau2 = cfg.get("tau2", 1.386)
+        cfg_alpha = cfg.get("alpha", 0.40)
 
         src.append(f"""
 #ifndef WAKE_DECISION_MODE_T_DEFINED
@@ -1493,7 +1552,8 @@ typedef enum {{
     WAKE_DECISION_ADDITIVE       = 1,
     WAKE_DECISION_MULTIPLICATIVE = 2,
     WAKE_DECISION_MARGIN_RATIO   = 3,
-    WAKE_DECISION_DYNAMIC        = 4
+    WAKE_DECISION_DYNAMIC        = 4,
+    WAKE_DECISION_LOGIT_BONUS    = 5
 }} wake_decision_mode_t;
 #endif
 
@@ -1523,6 +1583,15 @@ typedef enum {{
 #endif
 #ifndef WAKE_CONFIG_DYNAMIC_MAX
 #define WAKE_CONFIG_DYNAMIC_MAX    {cfg_dynamic_max:.2f}f
+#endif
+#ifndef WAKE_CONFIG_TAU1
+#define WAKE_CONFIG_TAU1           {cfg_tau1:.2f}f
+#endif
+#ifndef WAKE_CONFIG_TAU2
+#define WAKE_CONFIG_TAU2           {cfg_tau2:.2f}f
+#endif
+#ifndef WAKE_CONFIG_ALPHA
+#define WAKE_CONFIG_ALPHA          {cfg_alpha:.2f}f
 #endif
 """)
 
@@ -2350,7 +2419,8 @@ MODE_NAMES = {
     1: "additive",
     2: "mult",
     3: "margin",
-    4: "dynamic"
+    4: "dynamic",
+    5: "logit_bonus"
 }
 
 MODE_ENUM_MAP = {
@@ -2358,7 +2428,8 @@ MODE_ENUM_MAP = {
     1: "WAKE_DECISION_ADDITIVE",
     2: "WAKE_DECISION_MULTIPLICATIVE",
     3: "WAKE_DECISION_MARGIN_RATIO",
-    4: "WAKE_DECISION_DYNAMIC"
+    4: "WAKE_DECISION_DYNAMIC",
+    5: "WAKE_DECISION_LOGIT_BONUS"
 }
 
 
@@ -2398,6 +2469,18 @@ def eval_decision_vector(p1, p2, mode, cfg):
         d_max = cfg.get("dynamic_max", 0.92)
         dyn_th = np.clip(th_l2_nom - k * (p1 - th_l1_invoke), d_min, d_max)
         return (p1 >= th_l1_invoke) & (p2 >= th_floor) & (p2 >= dyn_th)
+    elif mode == 5:  # LOGIT_BONUS (T130)
+        th_floor = cfg.get("th_floor", 0.65)
+        tau1 = cfg.get("tau1", 0.0)
+        tau2 = cfg.get("tau2", 1.386)
+        alpha = cfg.get("alpha", 0.40)
+        p1_c = np.clip(p1, 1e-6, 1.0 - 1e-6)
+        p2_c = np.clip(p2, 1e-6, 1.0 - 1e-6)
+        z1 = np.log(p1_c / (1.0 - p1_c))
+        z2 = np.log(p2_c / (1.0 - p2_c))
+        excess = np.maximum(0.0, z1 - tau1)
+        s_logit = z2 + alpha * excess
+        return (p2 >= th_floor) & (z1 >= tau1) & (s_logit >= tau2)
     return np.zeros(len(p1), dtype=bool)
 
 
@@ -2432,8 +2515,8 @@ def benchmark_l1_variants(arch_dict, ws_train_bal, ws_val, epochs, seed, confuse
     results = []
 
     y_val = (ws_val.y == 1.0)
-    conf_val = (ws_val.y == 0.0) & (ws_val.y_l1 > 0.0)
-    neg_val = (ws_val.y == 0.0) & (ws_val.y_l1 == 0.0)
+    conf_val = np.array([g[0] == "confuser" for g in ws_val.groups])
+    neg_val = np.array([g[0] == "negative" for g in ws_val.groups])
 
     for vname in variants:
         if vname not in arch_dict:
@@ -2581,10 +2664,34 @@ def sweep_decision_modes(model_l1, model_l2, ws_val, streams_fp,
                     "cfg": cfg, "recall_e2e": rec, "val_fpr": fpr,
                     "confirmed": conf, "fp_per_hour": fp_h,
                     "th_l1_nom": 0.45, "th_l2_nom": th2_nom, "th_l1_invoke": 0.35, "th_floor": floor,
-                    "combo_th": 0.0, "dynamic_k": k, "dynamic_min": 0.70, "dynamic_max": 0.92
+                    "combo_th": 0.0, "dynamic_k": k, "dynamic_min": 0.70, "dynamic_max": 0.92,
+                    "tau1": 0.0, "tau2": 1.386, "alpha": 0.40
                 })
 
-    all_mode_rows = [cascade_rows, additive_rows, mult_rows, margin_rows, dynamic_rows]
+    # 5. LOGIT_BONUS (T130)
+    logit_bonus_rows = []
+    for floor in (0.60, 0.65, 0.70):
+        for tau1 in (-0.5, 0.0, 0.5):
+            for tau2 in (1.0, 1.2, 1.386, 1.6, 1.8, 2.0):
+                for alpha in (0.2, 0.3, 0.4, 0.5, 0.6):
+                    cfg = {"th_l1_invoke": 0.35, "th_floor": floor, "tau1": tau1, "tau2": tau2, "alpha": alpha,
+                           "th_l1_nom": 0.45, "th_l2_nom": 0.80}
+                    ok_val = eval_decision_vector(p1_val, p2_val, 5, cfg)
+                    rec = float(np.mean(ok_val[y_val])) if np.any(y_val) else 0.0
+                    fpr = float(np.mean(ok_val[~y_val])) if np.any(~y_val) else 0.0
+                    conf = int(np.sum(eval_decision_vector(bg_p1_035, bg_p2_035, 5, cfg)))
+                    fp_h = conf / bg_hours if bg_hours > 0 else 0.0
+                    logit_bonus_rows.append({
+                        "mode": 5, "mode_name": "logit_bonus",
+                        "cond": f"L2>={floor:.2f} & z1>={tau1:.1f} & z2+{alpha:.1f}*(z1-{tau1:.1f})>={tau2:.2f}",
+                        "cfg": cfg, "recall_e2e": rec, "val_fpr": fpr,
+                        "confirmed": conf, "fp_per_hour": fp_h,
+                        "th_l1_nom": 0.45, "th_l2_nom": 0.80, "th_l1_invoke": 0.35, "th_floor": floor,
+                        "combo_th": 0.0, "dynamic_k": 2.0, "dynamic_min": 0.70, "dynamic_max": 0.92,
+                        "tau1": tau1, "tau2": tau2, "alpha": alpha
+                    })
+
+    all_mode_rows = [cascade_rows, additive_rows, mult_rows, margin_rows, dynamic_rows, logit_bonus_rows]
 
     # Для каждого режима отбираем лучшую точку
     best_by_mode = []
@@ -2598,9 +2705,9 @@ def sweep_decision_modes(model_l1, model_l2, ws_val, streams_fp,
         best_by_mode.append(best_r)
         alternatives.append(best_r)
 
-    # Выбор среди всех 5 режимов (§5.2 п.3-4)
-    # Проверяем, есть ли комбо-моды (индексы 1..4), удержавшие FP/час <= target_fp_per_hour
-    combo_ok = [best_by_mode[i] for i in range(1, 5) if best_by_mode[i]["fp_per_hour"] <= target_fp_per_hour]
+    # Выбор среди всех режимов (§5.2 п.3-4)
+    # Проверяем, есть ли комбо-моды (индексы 1..len), удержавшие FP/час <= target_fp_per_hour
+    combo_ok = [best_by_mode[i] for i in range(1, len(best_by_mode)) if best_by_mode[i]["fp_per_hour"] <= target_fp_per_hour]
     cascade_best = best_by_mode[0]
 
     if not combo_ok:
@@ -2611,7 +2718,7 @@ def sweep_decision_modes(model_l1, model_l2, ws_val, streams_fp,
     else:
         # Среди подходящих режимов выбираем максимальный recall
         all_ok = [r for r in best_by_mode if r["fp_per_hour"] <= target_fp_per_hour]
-        # При равенстве recall — преимущество более простой моде: cascade(0) < additive(1) < mult(2) < margin(3) < dynamic(4)
+        # При равенстве recall — преимущество более простой моде
         chosen = max(all_ok, key=lambda r: (round(r["recall_e2e"], 4), -r["fp_per_hour"], -r["mode"]))
         chosen = dict(chosen)
         chosen["fallback"] = (chosen["mode"] == 0)
@@ -3307,9 +3414,15 @@ def parse_args(argv=None):
     p.add_argument("--firmware-main", default="firmware/main",
                    help="каталог прошивки для --export")
     p.add_argument("--epochs", type=int, default=30, help="эпох на модель")
-    p.add_argument("--l1-confuser-target", type=float, default=0.50,
-                   help="мягкая целевая метка L1 для конфузеров (по умолчанию 0.50, "
-                        "в диапазоне [0.0, 1.0]). Позитив — 1.0, шум — 0.0")
+    p.add_argument("--l1-confuser-target", type=float, default=0.0,
+                   help="мягкая целевая метка L1 для конфузеров (по умолчанию 0.0, "
+                        "в диапазоне [0.0, 0.15]). Позитив — 1.0, шум — 0.0")
+    p.add_argument("--l1-confuser-weight", type=float, default=0.4,
+                   help="вес выборки (sample_weight) L1 для конфузеров (по умолчанию 0.4)")
+    p.add_argument("--l1-easy-neg-weight", type=float, default=0.2,
+                   help="вес выборки (sample_weight) L1 для легких негативов/фона (по умолчанию 0.2)")
+    p.add_argument("--l2-easy-neg-weight", type=float, default=0.05,
+                   help="вес выборки (sample_weight) L2 для легких негативов/фона (по умолчанию 0.05)")
     p.add_argument("--benchmark-l1", action="store_true",
                    help="прогнать и сравнить все 4 варианта L1 (base, deep, wide, wide-deep) "
                         "на мягких метках перед основным обучением")
@@ -3412,11 +3525,16 @@ def choose_holdout_days(station_items, requested):
 def main(argv=None):
     args = parse_args(argv)
     Item.l1_confuser_target = args.l1_confuser_target
+    Item.l1_confuser_weight = args.l1_confuser_weight
+    Item.l1_easy_neg_weight = args.l1_easy_neg_weight
+    Item.l2_easy_neg_weight = args.l2_easy_neg_weight
     t_start = time.time()
     out_dir = os.path.abspath(args.out)
     os.makedirs(out_dir, exist_ok=True)
     print(f"[0] выходной каталог {out_dir}")
-    print(f"    L1 soft target для конфузеров: {args.l1_confuser_target:.2f}")
+    print(f"    L1 soft target для конфузеров: {args.l1_confuser_target:.2f} "
+          f"(вес {args.l1_confuser_weight:.2f}, фон {args.l1_easy_neg_weight:.2f})")
+    print(f"    L2 легкие негативы вес: {args.l2_easy_neg_weight:.2f}")
 
     if args.quick:
         args.epochs = min(args.epochs, 4)
