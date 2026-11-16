@@ -397,7 +397,7 @@ run "wake build" "$CXX" -std=c++17 -Wall -Wextra \
     -I"$WAKE" -I"$HTTP_MOCK" -I"$CFG_MOCK" -I"$SUPPORT" -I"$MAIN" \
     -DWAKE_TEST_JUDGE=1 -DKOUKI_TEST_LOG_CAPTURE \
     "$TEST/test_wake.cpp" \
-    "$MAIN/app_wake.cpp" "$MAIN/app_wake_verify.cpp" \
+    "$MAIN/app_wake.cpp" "$MAIN/app_wake_telemetry.cpp" "$MAIN/app_wake_verify.cpp" \
     "$MAIN/app_config.cpp" "$MAIN/app_http.cpp" \
     "$OBJ_DIR/wake_mock.o" "$OBJ_DIR/http_mock.o" \
     "$OBJ_DIR/nvs_mock.o" "$OBJ_DIR/mbedtls_mock.o" "$OBJ_DIR/config_stubs.o" "$OBJ_DIR/root_pem.o" \
@@ -410,7 +410,7 @@ run "wake build one-level" "$CXX" -std=c++17 -Wall -Wextra \
     -I"$WAKE/legacy" -I"$WAKE" -I"$HTTP_MOCK" -I"$CFG_MOCK" -I"$SUPPORT" -I"$MAIN" \
     -DWAKE_TEST_JUDGE=0 -DKOUKI_TEST_LOG_CAPTURE \
     "$TEST/test_wake.cpp" \
-    "$MAIN/app_wake.cpp" "$MAIN/app_wake_verify.cpp" \
+    "$MAIN/app_wake.cpp" "$MAIN/app_wake_telemetry.cpp" "$MAIN/app_wake_verify.cpp" \
     "$MAIN/app_config.cpp" "$MAIN/app_http.cpp" \
     "$OBJ_DIR/wake_mock.o" "$OBJ_DIR/http_mock.o" \
     "$OBJ_DIR/nvs_mock.o" "$OBJ_DIR/mbedtls_mock.o" "$OBJ_DIR/config_stubs.o" "$OBJ_DIR/root_pem.o" \
@@ -461,7 +461,7 @@ run "voice build" "$CXX" -std=c++17 -Wall -Wextra \
     -I"$WAKE" -I"$HTTP_MOCK" -I"$CFG_MOCK" -I"$SUPPORT" -I"$MAIN" -I"$MAIN/fsm" \
     -DKOUKI_MAIN_DIR="\"$MAIN\"" \
     "$TEST/test_voice.cpp" \
-    "$MAIN/app_voice.cpp" "$MAIN/app_wake.cpp" "$MAIN/app_vad.cpp" \
+    "$MAIN/app_voice.cpp" "$MAIN/app_wake.cpp" "$MAIN/app_wake_telemetry.cpp" "$MAIN/app_vad.cpp" \
     "$MAIN/app_config.cpp" "$MAIN/app_http.cpp" \
     "${FSM_CPP[@]}" \
     "$OBJ_DIR/app_history.o" "$OBJ_DIR/app_time.o" "$OBJ_DIR/app_power.o" \

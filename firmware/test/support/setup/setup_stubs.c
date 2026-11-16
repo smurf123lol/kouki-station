@@ -124,3 +124,7 @@ void kouki_wake_print_mode_diag(void)
 {
     printf("wake_mode: auto -> mult\nwake_combo_th: 55\nwake_floor: 65\n");
 }
+
+void kouki_wake_telemetry_flush(void)
+{
+}

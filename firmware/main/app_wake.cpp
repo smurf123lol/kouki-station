@@ -265,7 +265,7 @@ bool EvaluateDecision(float p1, float p2, const WakeDecisionConfig &cfg, float *
     }
 }
 
-Wake::Wake(Config &config, Http &http) : m_config(config), m_http(http) {}
+Wake::Wake(Config &config, Http &http) : m_config(config), m_http(http), m_telemetry_uploader(config, http, m_telemetry_pool) {}
 
 bool Wake::lock_state()
 {
@@ -553,11 +553,16 @@ esp_err_t Wake::init()
        на пороге 65 % они дают ложный хит. Глушим детектор, пока тракт не уляжется. */
     mute(10000);
 
+    m_telemetry_pool.init();
+    m_telemetry_uploader.init();
+
     return ESP_OK;
 }
 
 void Wake::deinit()
 {
+    m_telemetry_uploader.deinit();
+    m_telemetry_pool.deinit();
     const bool locked = lock_state();
     m_ready.store(false, std::memory_order_release);
     m_initialized = false;
@@ -624,12 +629,9 @@ void Wake::reset()
     }
 }
 
-int Wake::get_preroll(int16_t *dst, int max_samples)
+int Wake::copy_preroll_locked(int16_t *dst, int max_samples)
 {
     if (!dst || max_samples <= 0) {
-        return 0;
-    }
-    if (!lock_state()) {
         return 0;
     }
 
@@ -646,6 +648,15 @@ int Wake::get_preroll(int16_t *dst, int max_samples)
         memcpy(dst + first, m_preroll, ((size_t)n - first) * sizeof(int16_t));
     }
 
+    return n;
+}
+
+int Wake::get_preroll(int16_t *dst, int max_samples)
+{
+    if (!lock_state()) {
+        return 0;
+    }
+    int n = copy_preroll_locked(dst, max_samples);
     unlock_state();
     return n;
 }
@@ -736,6 +747,8 @@ bool Wake::feed(const int16_t *pcm, int samples)
         }
     }
 
+    m_telemetry_pool.push_audio(pcm, samples);
+
     if (!lock_state()) {
         return false;
     }
@@ -822,6 +835,9 @@ bool Wake::feed(const int16_t *pcm, int samples)
 
                 float score = 0.0f;
                 const bool decision = EvaluateDecision(m_trigger_l1_prob, p2_max, m_decision_cfg, &score);
+
+                // Фиксация вердикта L2 в слоте телеметрии (T131)
+                m_telemetry_pool.update_l2_result(m_current_telemetry_sample_id, p2_max, decision);
 
                 const float l1_logged = m_trigger_l1_prob;
                 if (decision) {
@@ -934,6 +950,22 @@ bool Wake::feed(const int16_t *pcm, int samples)
                 m_pending_l2 = true;
                 m_pending_l2_frames_left = 3;
                 m_trigger_l1_prob = l1_prob;
+
+                // T131: захват сэмпла телеметрии
+                int16_t preroll_buf[kWakeTelemetryPreRollSamples];
+                const int preroll_copied = copy_preroll_locked(preroll_buf, (int)kWakeTelemetryPreRollSamples);
+#ifdef ESP_PLATFORM
+                const uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000ULL);
+#else
+                const uint64_t now_ms = (uint64_t)m_frames_collected * 10ULL;
+#endif
+                m_current_telemetry_sample_id = m_telemetry_pool.on_l1_trigger(
+                    now_ms,
+                    l1_prob,
+                    WAKE_TRIGGER_TYPE_L1_ONLY,
+                    preroll_buf,
+                    (size_t)preroll_copied
+                );
 #else
                 float prob = wake_model_ey_gin_infer(m_norm_spec, m_infer_arena);
 
@@ -960,6 +992,25 @@ bool Wake::feed(const int16_t *pcm, int samples)
                                  (double)prob, (double)threshold);
                         detected = true;
                     }
+
+                    // T131: захват сэмпла в одноуровневом режиме
+                    int16_t preroll_buf[kWakeTelemetryPreRollSamples];
+                    const int preroll_copied = copy_preroll_locked(preroll_buf, (int)kWakeTelemetryPreRollSamples);
+#ifdef ESP_PLATFORM
+                    const uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000ULL);
+#else
+                    const uint64_t now_ms = (uint64_t)m_frames_collected * 10ULL;
+#endif
+                    const uint64_t s_id = m_telemetry_pool.on_l1_trigger(
+                        now_ms,
+                        prob,
+                        WAKE_TRIGGER_TYPE_L2_CONFIRMED,
+                        preroll_buf,
+                        (size_t)preroll_copied
+                    );
+                    if (s_id > 0) {
+                        m_telemetry_pool.update_l2_result(s_id, prob, true);
+                    }
                 }
 #endif
             }
@@ -968,6 +1019,15 @@ bool Wake::feed(const int16_t *pcm, int samples)
 
     unlock_state();
     return detected;
+}
+
+void Wake::telemetry_flush()
+{
+#ifdef ESP_PLATFORM
+    m_telemetry_uploader.trigger_flush();
+#else
+    m_telemetry_uploader.flush_batch_sync(true);
+#endif
 }
 
 Wake &wake()
@@ -1060,6 +1120,16 @@ void kouki_wake_print_mode_diag(void)
     }
 
     printf("wake_floor: %u\n", (unsigned)(cfg.th_l2_floor * 100.0f + 0.5f));
+}
+
+kouki_wake_telemetry_pool_t *kouki_wake_get_telemetry_pool(void)
+{
+    return &kouki::wake().telemetry_pool();
+}
+
+void kouki_wake_telemetry_flush(void)
+{
+    kouki::wake().telemetry_flush();
 }
 
 }  // extern "C"
