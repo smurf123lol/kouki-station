@@ -269,9 +269,9 @@ CLIP_MAX_FRACTION = 0.05
 
 @dataclass
 class Item:
-    l1_confuser_target: ClassVar[float] = 0.0
-    l1_confuser_weight: ClassVar[float] = 0.4
-    l1_easy_neg_weight: ClassVar[float] = 0.2
+    l1_confuser_target: ClassVar[float] = 0.10
+    l1_confuser_weight: ClassVar[float] = 0.15
+    l1_easy_neg_weight: ClassVar[float] = 0.30
     l2_easy_neg_weight: ClassVar[float] = 0.05
     path: str
     cls: str            # positive / negative / confuser
@@ -3414,13 +3414,13 @@ def parse_args(argv=None):
     p.add_argument("--firmware-main", default="firmware/main",
                    help="каталог прошивки для --export")
     p.add_argument("--epochs", type=int, default=30, help="эпох на модель")
-    p.add_argument("--l1-confuser-target", type=float, default=0.0,
-                   help="мягкая целевая метка L1 для конфузеров (по умолчанию 0.0, "
+    p.add_argument("--l1-confuser-target", type=float, default=0.10,
+                   help="мягкая целевая метка L1 для конфузеров (по умолчанию 0.10, "
                         "в диапазоне [0.0, 0.15]). Позитив — 1.0, шум — 0.0")
-    p.add_argument("--l1-confuser-weight", type=float, default=0.4,
-                   help="вес выборки (sample_weight) L1 для конфузеров (по умолчанию 0.4)")
-    p.add_argument("--l1-easy-neg-weight", type=float, default=0.2,
-                   help="вес выборки (sample_weight) L1 для легких негативов/фона (по умолчанию 0.2)")
+    p.add_argument("--l1-confuser-weight", type=float, default=0.15,
+                   help="вес выборки (sample_weight) L1 для конфузеров (по умолчанию 0.15)")
+    p.add_argument("--l1-easy-neg-weight", type=float, default=0.30,
+                   help="вес выборки (sample_weight) L1 для легких негативов/фона (по умолчанию 0.30)")
     p.add_argument("--l2-easy-neg-weight", type=float, default=0.05,
                    help="вес выборки (sample_weight) L2 для легких негативов/фона (по умолчанию 0.05)")
     p.add_argument("--benchmark-l1", action="store_true",
