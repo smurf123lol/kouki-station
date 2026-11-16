@@ -16,6 +16,7 @@
 #include "freertos/semphr.h"
 
 #include "dl_rfft.h"
+#include "app_wake_telemetry.hpp"
 
 namespace kouki {
 
@@ -155,6 +156,11 @@ public:
 
     /** Конфигурация решающего правила wake-word (T129). */
     const WakeDecisionConfig &decision_config() const { return m_decision_cfg; }
+
+    /** @brief Пул телеметрии сэмплов wake-word (T131). */
+    WakeTelemetryPool &telemetry_pool() { return m_telemetry_pool; }
+    WakeTelemetryUploader &telemetry_uploader() { return m_telemetry_uploader; }
+    void telemetry_flush();
 
     /**
      * Проверяет чанк PCM 16 кГц/моно: копит шаги по 160 сэмплов, каждые
@@ -308,6 +314,11 @@ private:
     int16_t m_preroll[kPrerollSamples]{};
     size_t m_preroll_len = 0;
     size_t m_preroll_write = 0;
+
+    int copy_preroll_locked(int16_t *dst, int max_samples);
+    WakeTelemetryPool m_telemetry_pool;
+    WakeTelemetryUploader m_telemetry_uploader;
+    uint64_t m_current_telemetry_sample_id = 0;
 };
 
 /*

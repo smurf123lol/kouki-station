@@ -410,6 +410,7 @@ void Setup::handle_console_command(const char *cmd)
                "  test_seed_history       — заполнить историю 10 тестовыми записями (отладка)\n"
                "  test_mock_done          — перевести FSM в DONE с длинным ответом (отладка)\n"
 #endif
+               "  wake_flush              — сбросить накопленную телеметрию wake-word на сервер\n"
                "  help                    — эта справка\n\n");
     } else if (strncmp(cmd, "set_wifi ", 9) == 0) {
         const char *args = cmd + 9;
@@ -556,6 +557,9 @@ void Setup::handle_console_command(const char *cmd)
         printf("Запуск записи (сессия ASK)…\n");
         kouki_voice_set_session(KOUKI_SESSION_ASK);
         kouki_voice_start_recording();
+    } else if (strcmp(cmd, "wake_flush") == 0 || strcmp(cmd, "flush_wake_samples") == 0) {
+        printf("Запуск отправки накопленных сэмплов телеметрии на сервер...\n");
+        kouki_wake_telemetry_flush();
     } else if (strcmp(cmd, "diag") == 0) {
         printf("Свободная память кучи: %u байт, PSRAM: %u байт\n",
                (unsigned)esp_get_free_heap_size(),

@@ -25,6 +25,7 @@ idf_component_register(
         "./ui/states/ui_settings_tile.cpp"
         "./ui/states/ui_modal_screens.cpp"
         "./app_wake.cpp"
+        "./app_wake_telemetry.cpp"
         "./app_wake_verify.cpp"
         "./app_tone.cpp"
         "./app_audio_out.cpp"

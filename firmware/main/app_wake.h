@@ -72,5 +72,18 @@ bool kouki_wake_feed(const int16_t *pcm, int samples);
 void kouki_wake_print_mode_diag(void);
 
 #ifdef __cplusplus
+namespace kouki { class WakeTelemetryPool; }
+typedef kouki::WakeTelemetryPool kouki_wake_telemetry_pool_t;
+#else
+typedef struct kouki_wake_telemetry_pool kouki_wake_telemetry_pool_t;
+#endif
+
+/**
+ * @brief Возвращает указатель на пул телеметрии wake-word (T131).
+ */
+kouki_wake_telemetry_pool_t *kouki_wake_get_telemetry_pool(void);
+void kouki_wake_telemetry_flush(void);
+
+#ifdef __cplusplus
 }
 #endif

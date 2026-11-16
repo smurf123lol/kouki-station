@@ -1398,6 +1398,195 @@ static void test_facade()
 
 // --------------------------------------------------------------- запуск -----
 
+
+// ----------------------------------------------------------- телеметрия -----
+
+static void test_telemetry_pool()
+{
+    std::printf("[TEST] 24. T131: kouki::WakeTelemetryPool (PSRAM-буфер, cooldown, кольцо, сброс)...\n");
+
+    kouki::WakeTelemetryPool pool;
+    CHECK(!pool.is_initialized(), "новый пул не инициализирован");
+    CHECK(pool.init(), "pool.init() успешен");
+    CHECK(pool.is_initialized(), "pool.is_initialized() == true");
+    CHECK(pool.ready_count() == 0, "начальный ready_count == 0");
+    CHECK(pool.total_captured() == 0, "total_captured == 0");
+    CHECK(pool.total_dropped_overflow() == 0, "total_dropped_overflow == 0");
+    CHECK(pool.total_cooldown_skipped() == 0, "total_cooldown_skipped == 0");
+
+    // 1. Предзапись и первый триггер L1
+    std::vector<int16_t> preroll(kouki::kWakeTelemetryPreRollSamples);
+    for (size_t i = 0; i < preroll.size(); ++i) {
+        preroll[i] = static_cast<int16_t>(i + 1);
+    }
+
+    uint64_t id1 = pool.on_l1_trigger(1000, 0.85f, kouki::WAKE_TRIGGER_TYPE_L1_ONLY,
+                                       preroll.data(), preroll.size());
+    CHECK(id1 == 1, "первый sample_id == 1");
+    CHECK(pool.total_captured() == 1, "total_captured == 1");
+    CHECK(pool.ready_count() == 0, "в процессе захвата ready_count == 0");
+
+    auto *slot0 = pool.host_get_slot(0);
+    CHECK(slot0 != nullptr, "slot0 доступен через host_get_slot");
+    CHECK(slot0->state == kouki::WakeTelemetrySlotState::CAPTURING, "состояние слота CAPTURING");
+    CHECK(slot0->header.sample_id == 1, "header.sample_id == 1");
+    CHECK(slot0->header.ts_ms == 1000, "header.ts_ms == 1000");
+    CHECK(slot0->header.l1_prob == 0.85f, "header.l1_prob сохранён");
+    CHECK(slot0->header.trigger_type == kouki::WAKE_TRIGGER_TYPE_L1_ONLY, "trigger_type L1_ONLY");
+    CHECK((slot0->header.decision_flags & kouki::WAKE_DECISION_FLAG_L1_TRIGGERED) != 0, "флаг L1_TRIGGERED взведен");
+    CHECK(slot0->pcm[0] == 1 && slot0->pcm[7999] == 8000, "предзапись 8000 сэмплов скопирована верно");
+
+    // 2. Cooldown: повторный триггер через 500 мс (< 1500 мс) должен быть отклонен
+    uint64_t id_reject = pool.on_l1_trigger(1500, 0.90f, kouki::WAKE_TRIGGER_TYPE_L1_ONLY,
+                                            preroll.data(), preroll.size());
+    CHECK(id_reject == 0, "cooldown отклоняет повторный триггер (возврат 0)");
+    CHECK(pool.total_cooldown_skipped() == 1, "total_cooldown_skipped == 1");
+
+    // 3. Дозапись аудиопотока (post-roll 16000 сэмплов)
+    std::vector<int16_t> audio_chunk(4000, 100);
+    for (int chunk = 0; chunk < 3; ++chunk) {
+        pool.push_audio(audio_chunk.data(), audio_chunk.size());
+        CHECK(slot0->state == kouki::WakeTelemetrySlotState::CAPTURING, "до окончания post-roll слот всё ещё CAPTURING");
+    }
+    CHECK(pool.ready_count() == 0, "еще не READY перед последней порцией");
+    pool.push_audio(audio_chunk.data(), audio_chunk.size());
+    CHECK(slot0->state == kouki::WakeTelemetrySlotState::READY, "после 16000 post-roll слот перешел в READY");
+    CHECK(pool.ready_count() == 1, "ready_count == 1");
+    CHECK(slot0->pcm[8000] == 100 && slot0->pcm[23999] == 100, "post-roll данные записаны корректно");
+
+    // 4. Обновление вердикта L2
+    pool.update_l2_result(1, 0.92f, true);
+    CHECK(slot0->header.l2_prob == 0.92f, "l2_prob обновлен");
+    CHECK(slot0->header.trigger_type == kouki::WAKE_TRIGGER_TYPE_L2_CONFIRMED, "trigger_type обновлен до L2_CONFIRMED");
+    CHECK((slot0->header.decision_flags & kouki::WAKE_DECISION_FLAG_L2_CONFIRMED) != 0, "флаг L2_CONFIRMED взведен");
+
+    // 5. Захват пачки (acquire_batch_for_upload) и возврат при ошибке сети (revert)
+    kouki::WakeTelemetrySlot *batch[10] = {};
+    size_t acquired = pool.acquire_batch_for_upload(batch, 10);
+    CHECK(acquired == 1, "взяли 1 готовый слот");
+    CHECK(batch[0] == slot0, "взят слот 0");
+    CHECK(slot0->state == kouki::WakeTelemetrySlotState::IN_FLIGHT, "слот перешел в IN_FLIGHT");
+    CHECK(pool.ready_count() == 0, "ready_count стал 0 во время отправки");
+
+    pool.revert_in_flight_batch();
+    CHECK(slot0->state == kouki::WakeTelemetrySlotState::READY, "после ошибки слот вернулся в READY");
+    CHECK(pool.ready_count() == 1, "ready_count снова 1");
+
+    // 6. Подтверждение отправки (confirm_uploaded_batch)
+    acquired = pool.acquire_batch_for_upload(batch, 10);
+    CHECK(acquired == 1, "повторный acquire успешен");
+    uint64_t accepted_ids[1] = { 1 };
+    pool.confirm_uploaded_batch(accepted_ids, 1);
+    CHECK(slot0->state == kouki::WakeTelemetrySlotState::FREE, "после confirm слот освобожден (FREE)");
+    CHECK(pool.ready_count() == 0, "ready_count == 0 после освобождения");
+
+    // 7. Переполнение пула слотов (ring buffer overwrite)
+    for (size_t s = 0; s < kouki::kWakeTelemetrySlotCount; ++s) {
+        uint64_t id = pool.on_l1_trigger(3000 + s * 2000, 0.8f, kouki::WAKE_TRIGGER_TYPE_L1_ONLY,
+                                         preroll.data(), preroll.size());
+        CHECK(id != 0, "слот успешно захвачен");
+        std::vector<int16_t> full_postroll(kouki::kWakeTelemetryPostRollSamples, 50);
+        pool.push_audio(full_postroll.data(), full_postroll.size());
+    }
+    CHECK(pool.ready_count() == kouki::kWakeTelemetrySlotCount, "все 24 слота заполнены и READY");
+    CHECK(pool.total_dropped_overflow() == 0, "переполнений еще не было");
+
+    // Триггерим 25-й сэмпл: должен вытеснить самый старый READY слот (slot 0)
+    uint64_t id25 = pool.on_l1_trigger(60000, 0.85f, kouki::WAKE_TRIGGER_TYPE_L1_ONLY,
+                                        preroll.data(), preroll.size());
+    CHECK(id25 != 0, "25-й сэмпл выделен через вытеснение");
+    CHECK(pool.total_dropped_overflow() == 1, "total_dropped_overflow инкрементирован");
+    CHECK(slot0->state == kouki::WakeTelemetrySlotState::CAPTURING, "slot0 вытеснен и стал CAPTURING");
+    CHECK((slot0->header.decision_flags & kouki::WAKE_DECISION_FLAG_OVERFLOW_DROPPED) != 0,
+          "слот получил флаг WAKE_DECISION_FLAG_OVERFLOW_DROPPED");
+
+    // 8. C-фасад и интеграция в Wake
+    reset_all();
+    CHECK(kouki_wake_init() == ESP_OK, "kouki_wake_init успешен");
+    kouki_wake_telemetry_pool_t *wpool = kouki_wake_get_telemetry_pool();
+    CHECK(wpool != nullptr, "kouki_wake_get_telemetry_pool возвращает не null");
+    CHECK(wpool->is_initialized(), "пул в Wake инициализирован при wake_init");
+    kouki_wake_deinit();
+    CHECK(!wpool->is_initialized(), "пул освобожден при wake_deinit");
+}
+
+
+// -------------------------------------------------- выгрузка телеметрии -----
+
+static void test_telemetry_uploader()
+{
+    std::printf("[TEST] 25. T131: kouki::WakeTelemetryUploader (HTTP multipart/form-data, retry/revert, CLI)...\n");
+
+    reset_all();
+    CHECK(kouki_wake_init() == ESP_OK, "kouki_wake_init успешен");
+
+    kouki::Wake &w = kouki::wake();
+    kouki::WakeTelemetryPool &pool = w.telemetry_pool();
+    kouki::WakeTelemetryUploader &uploader = w.telemetry_uploader();
+
+    CHECK(uploader.is_initialized(), "uploader is_initialized == true");
+
+    // 1. Пустой пул -> отправка 0
+    size_t flushed = uploader.flush_batch_sync(false);
+    CHECK(flushed == 0, "при пустом пуле flushed == 0");
+
+    // 2. Добавляем 1 сэмпл в READY
+    std::vector<int16_t> preroll(kouki::kWakeTelemetryPreRollSamples, 10);
+    uint64_t id1 = pool.on_l1_trigger(1000, 0.88f, kouki::WAKE_TRIGGER_TYPE_L1_ONLY, preroll.data(), preroll.size());
+    CHECK(id1 != 0, "триггер 1 успешен");
+    std::vector<int16_t> postroll(kouki::kWakeTelemetryPostRollSamples, 20);
+    pool.push_audio(postroll.data(), postroll.size());
+    CHECK(pool.ready_count() == 1, "1 слот в READY");
+
+    // 3. Не idle -> отказ отправки
+    uploader.host_set_voice_idle(false);
+    flushed = uploader.flush_batch_sync(false);
+    CHECK(flushed == 0, "не idle -> отказ отправки");
+
+    // 4. Idle, но < 4 слотов и не force -> отказ отправки
+    uploader.host_set_voice_idle(true);
+    flushed = uploader.flush_batch_sync(false);
+    CHECK(flushed == 0, "ready < 4 и не force -> отказ отправки");
+
+    // 5. Успешная отправка с force = true (wake_flush)
+    http_mock_reset();
+    http_mock_set_response(200, "{\"accepted_ids\":[1]}");
+    flushed = uploader.flush_batch_sync(true);
+    CHECK(flushed == 1, "force=true успешно отправил 1 слот");
+    CHECK(pool.ready_count() == 0, "после отправки ready_count стал 0");
+
+    // Проверяем заголовки и тело HTTP
+    const esp_http_client_config_t *last_cfg = http_mock_last_config();
+    CHECK(last_cfg != nullptr, "http запрос был совершен");
+    CHECK(std::strstr(last_cfg->url, "/api/v1/telemetry/wake-samples/batch") != nullptr, "URL запроса правильный");
+
+    const char *ctype = http_mock_header("Content-Type");
+    CHECK(ctype != nullptr && std::strstr(ctype, "multipart/form-data; boundary=----KoukiWakeBoundary") != nullptr,
+          "заголовок Content-Type содержит boundary");
+
+    const char *auth = http_mock_header("Authorization");
+    CHECK(auth != nullptr && std::strstr(auth, "Bearer ") != nullptr,
+          "заголовок Authorization передан");
+
+    CHECK(http_mock_written_bytes() > 48000, "отправлено больше 48 КБ (манифест + PCM сэмпл)");
+
+    // 6. Ошибка сети и возврат слотов (revert)
+    uint64_t id2 = pool.on_l1_trigger(10000, 0.91f, kouki::WAKE_TRIGGER_TYPE_L1_ONLY, preroll.data(), preroll.size());
+    CHECK(id2 != 0, "триггер 2 успешен");
+    pool.push_audio(postroll.data(), postroll.size());
+    CHECK(pool.ready_count() == 1, "снова 1 слот в READY");
+
+    http_mock_reset();
+    http_mock_set_response(500, "{\"error\":\"server error\"}");
+    flushed = uploader.flush_batch_sync(true);
+    CHECK(flushed == 0, "при HTTP 500 flushed == 0");
+    CHECK(pool.ready_count() == 1, "слот возвращен в READY (revert)");
+
+    // 7. C-фасад kouki_wake_telemetry_flush
+    kouki_wake_telemetry_flush();
+    kouki_wake_deinit();
+}
+
 int main()
 {
     std::printf("=== T121 П9: kouki::Wake + kouki::WakeVerify ===\n");
@@ -1435,6 +1624,8 @@ int main()
     test_decision_modes_feed();
     test_nvs_mode_fallback();
     test_l1_smoothing_and_multi_offset();
+    test_telemetry_pool();
+    test_telemetry_uploader();
 
     std::printf("=== Wake (%s): %d проверок PASS ===\n", kJudge ? "два уровня" : "один уровень", g_checks);
     return 0;
