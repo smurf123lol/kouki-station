@@ -555,6 +555,18 @@ esp_err_t Wake::init()
 
     m_telemetry_pool.init();
     m_telemetry_uploader.init();
+#ifdef ESP_PLATFORM
+    if (!m_telemetry_preroll_buf) {
+        m_telemetry_preroll_buf = (int16_t *)heap_caps_malloc(
+            kWakeTelemetryPreRollSamples * sizeof(int16_t),
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+        );
+    }
+#else
+    if (!m_telemetry_preroll_buf) {
+        m_telemetry_preroll_buf = (int16_t *)malloc(kWakeTelemetryPreRollSamples * sizeof(int16_t));
+    }
+#endif
 
     return ESP_OK;
 }
@@ -563,6 +575,10 @@ void Wake::deinit()
 {
     m_telemetry_uploader.deinit();
     m_telemetry_pool.deinit();
+    if (m_telemetry_preroll_buf) {
+        free(m_telemetry_preroll_buf);
+        m_telemetry_preroll_buf = nullptr;
+    }
     const bool locked = lock_state();
     m_ready.store(false, std::memory_order_release);
     m_initialized = false;
@@ -951,9 +967,10 @@ bool Wake::feed(const int16_t *pcm, int samples)
                 m_pending_l2_frames_left = 3;
                 m_trigger_l1_prob = l1_prob;
 
-                // T131: захват сэмпла телеметрии
-                int16_t preroll_buf[kWakeTelemetryPreRollSamples];
-                const int preroll_copied = copy_preroll_locked(preroll_buf, (int)kWakeTelemetryPreRollSamples);
+                // T131: захват сэмпла телеметрии (SPIRAM буфер под lock_state, 0 байт стека и 0 байт SRAM)
+                const int preroll_copied = (m_telemetry_preroll_buf != nullptr)
+                    ? copy_preroll_locked(m_telemetry_preroll_buf, (int)kWakeTelemetryPreRollSamples)
+                    : 0;
 #ifdef ESP_PLATFORM
                 const uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000ULL);
 #else
@@ -963,7 +980,7 @@ bool Wake::feed(const int16_t *pcm, int samples)
                     now_ms,
                     l1_prob,
                     WAKE_TRIGGER_TYPE_L1_ONLY,
-                    preroll_buf,
+                    m_telemetry_preroll_buf,
                     (size_t)preroll_copied
                 );
 #else
@@ -994,8 +1011,9 @@ bool Wake::feed(const int16_t *pcm, int samples)
                     }
 
                     // T131: захват сэмпла в одноуровневом режиме
-                    int16_t preroll_buf[kWakeTelemetryPreRollSamples];
-                    const int preroll_copied = copy_preroll_locked(preroll_buf, (int)kWakeTelemetryPreRollSamples);
+                    const int preroll_copied = (m_telemetry_preroll_buf != nullptr)
+                        ? copy_preroll_locked(m_telemetry_preroll_buf, (int)kWakeTelemetryPreRollSamples)
+                        : 0;
 #ifdef ESP_PLATFORM
                     const uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000ULL);
 #else
@@ -1005,7 +1023,7 @@ bool Wake::feed(const int16_t *pcm, int samples)
                         now_ms,
                         prob,
                         WAKE_TRIGGER_TYPE_L2_CONFIRMED,
-                        preroll_buf,
+                        m_telemetry_preroll_buf,
                         (size_t)preroll_copied
                     );
                     if (s_id > 0) {

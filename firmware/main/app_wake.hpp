@@ -319,6 +319,7 @@ private:
     WakeTelemetryPool m_telemetry_pool;
     WakeTelemetryUploader m_telemetry_uploader;
     uint64_t m_current_telemetry_sample_id = 0;
+    int16_t *m_telemetry_preroll_buf = nullptr;
 };
 
 /*
