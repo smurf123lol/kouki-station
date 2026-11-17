@@ -21,9 +21,9 @@ class Http;
 
 
 constexpr uint32_t kWakeTelemetrySampleRateHz = 16000;
-constexpr size_t kWakeTelemetryPreRollSamples = 8000;    // 500 ms @ 16 kHz
-constexpr size_t kWakeTelemetryPostRollSamples = 16000;  // 1000 ms @ 16 kHz
-constexpr size_t kWakeTelemetryTotalSamples = kWakeTelemetryPreRollSamples + kWakeTelemetryPostRollSamples; // 24000 (1.5 s)
+constexpr size_t kWakeTelemetryPreRollSamples = 20000;   // 1250 ms @ 16 kHz
+constexpr size_t kWakeTelemetryPostRollSamples = 12000;  // 750 ms @ 16 kHz
+constexpr size_t kWakeTelemetryTotalSamples = kWakeTelemetryPreRollSamples + kWakeTelemetryPostRollSamples; // 32000 (2.0 s)
 constexpr size_t kWakeTelemetrySlotCount = 24;
 constexpr uint64_t kWakeTelemetryCooldownMs = 1500;
 

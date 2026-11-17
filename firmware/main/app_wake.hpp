@@ -105,8 +105,8 @@ public:
      */
     static constexpr int kJudgeFrames = 74;
     static constexpr int kJudgeMelBins = 20;
-    /** Размер кольца предзаписи: 16000 сэмплов = 1 с при 16 кГц. */
-    static constexpr size_t kPrerollSamples = 16000;
+    /** Размер кольца предзаписи: 24000 сэмплов = 1.5 с при 16 кГц. */
+    static constexpr size_t kPrerollSamples = 24000;
 
     Wake(Config &config, Http &http);
     Wake(const Wake &) = delete;

@@ -1,0 +1,2 @@
+source /srv/kouki-workspace/kouki-station/firmware/_scratch/build-master/bootloader/gdbinit/symbols
+source /srv/kouki-workspace/kouki-station/firmware/_scratch/build-master/bootloader/gdbinit/connect
