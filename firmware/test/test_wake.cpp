@@ -822,43 +822,42 @@ static void test_judge_confirms_candidate()
         return;
     }
 
-    kouki::wake().host_set_judge_mock(true, 0.80f, 0.95f);
+    kouki::wake().host_set_judge_mock(true, 0.90f, 0.95f);
     kouki_test_log_clear();
-    const std::vector<int16_t> pcm = make_loud(samples_for_steps(2), 3000);
+    const std::vector<int16_t> pcm = make_loud(samples_for_steps(6), 3000);
     CHECK(feed_chunks(pcm) == 1, "два хита L1 + судья выше порога = один хит");
     CHECK(kouki::wake().host_judge_l2_calls() == 1, "судья спрошен ровно один раз");
-    CHECK(kouki_test_log_contains("wake подтверждён (l1=0.80, l2=0.95)"),
+    CHECK(kouki_test_log_contains("wake подтверждён (mode=mult, l1=0.90, l2=0.95"),
           "в журнале оба числа — по ним разбирают ложные срабатывания");
 }
 
 /*
- * Порог L2 в двухуровневом режиме — дефолт Kconfig, сдвинутый слайдером NVS
- * от нейтрали 65 (спека §7). Ветка живёт в анонимном namespace app_wake.cpp,
- * поэтому наблюдаем её по логу init(): он печатает и действующий порог L2, и
- * положение слайдера.
+ * Калиброванные 3 профиля чувствительности в двухуровневом режиме (T131):
+ * профиль 1 (Recall), профиль 2 (Стандарт), профиль 3 (Строгий).
  */
 static void test_judge_threshold_from_nvs()
 {
-    std::printf("[TEST] 23. порог L2: слайдер NVS сдвигает дефолт Kconfig...\n");
+    std::printf("[TEST] 23. профили wake_prof из NVS (Recall / Стандарт / Строгий)...\n");
 
     struct Case {
-        uint8_t nvs;
+        uint8_t profile;
         const char *expected;
         const char *why;
     };
     const Case cases[] = {
-        {65, "l2 80%", "нейтраль 65 -> дефолт Kconfig 80"},
-        {10, "l2 50%", "низ слайдера -> нижняя граница 50"},
-        {95, "l2 99%", "верх слайдера -> верхняя граница 99"},
+        {1, "пороги l1 0.35, l2 0.70, combo 0.65", "профиль 1 (Recall)"},
+        {2, "пороги l1 0.40, l2 0.80, combo 0.80", "профиль 2 (Стандарт)"},
+        {3, "пороги l1 0.45, l2 0.90, combo 0.90", "профиль 3 (Строгий)"},
     };
 
     for (const Case &c : cases) {
-        reset_all(true, c.nvs);
+        reset_all(true, 65);
+        CHECK(kouki_config_set_wake_profile(c.profile) == ESP_OK, "профиль принят");
         kouki_test_log_clear();
         CHECK(kouki_wake_init() == ESP_OK, "init -> ESP_OK");
         if (kJudge) {
             CHECK(kouki_test_log_contains(c.expected), c.why);
-            CHECK(kouki_test_log_contains("пороги l1 45%"), "порог L1 берётся только из Kconfig");
+            CHECK(kouki_test_log_contains("-> multiplicative"), "режим multiplicative активен");
         } else {
             CHECK(kouki_test_log_contains("microWakeWord INT8"), "одноуровневый лог дословно прежний");
         }
@@ -1161,7 +1160,7 @@ static void test_nvs_mode_fallback()
         reset_all(true, 65, 2, 55);
         kouki_test_log_clear();
         CHECK(kouki_wake_init() == ESP_OK, "init -> ESP_OK");
-        CHECK(kouki_test_log_contains("wake: режим nvs -> multiplicative (combo 0.55, floor 0.65)"),
+        CHECK(kouki_test_log_contains("wake: режим nvs -> multiplicative (combo 0.55, floor 0.70)"),
               "NVS 2 даёт режим multiplicative с combo 0.55");
         CHECK(kouki::wake().decision_config().mode == WAKE_DECISION_MULTIPLICATIVE, "эффективная мода = mult");
     }
@@ -1208,7 +1207,7 @@ static void test_l1_smoothing_and_multi_offset()
     // 2. Два импульса L1 взводят L2, и multi-offset выполняет ровно 3 прогона L2 (-3, 0, +3)
     wake_mock_advance_us(1000 * 1000);
     kouki_wake_reset();
-    kouki::wake().host_set_judge_mock(true, 0.80f, 0.95f);
+    kouki::wake().host_set_judge_mock(true, 0.90f, 0.95f);
     CHECK(feed_chunks(make_loud(samples_for_steps(2), 3000)) == 1, "2 импульса -> хит L2");
     CHECK(kouki::wake().host_judge_l2_calls() == 1, "вызов L2 ровно один раз");
     CHECK(kouki::wake().host_judge_l2_runs() == 3, "multi-offset L2 выполнил 3 прогона");
