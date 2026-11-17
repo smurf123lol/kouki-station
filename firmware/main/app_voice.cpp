@@ -91,7 +91,7 @@ esp_err_t Voice::init(kouki_voice_event_cb_t cb, void *ctx)
     m_vad.init();
 
 #ifdef ESP_PLATFORM
-    if (xTaskCreatePinnedToCore(record_task_entry, "kouki.record", 8192, this, 20, nullptr, 1) != pdPASS) {
+    if (xTaskCreatePinnedToCore(record_task_entry, "kouki.record", 8192, this, 5, nullptr, 1) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
 
@@ -275,6 +275,7 @@ void Voice::record_loop()
             continue;
         }
 
+        m_wake.feed_audio(m_mono, kouki::voice::RECORD_CHUNK);
         m_manager.step(m_mono, kouki::voice::RECORD_CHUNK);
     }
 }

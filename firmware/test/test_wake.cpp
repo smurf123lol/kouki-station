@@ -380,7 +380,7 @@ static void test_preroll_ring()
     /* Кольцо предзаписи переживает и reset(), и deinit() — как в образе
      * (wake_reset_locked() его не трогает). Поэтому чистим явно. */
     kouki_wake_preroll_clear();
-    std::vector<int16_t> dst(20000, -1);
+    std::vector<int16_t> dst(28000, -1);
     CHECK(kouki_wake_get_preroll(dst.data(), static_cast<int>(dst.size())) == 0, "пустое кольцо -> 0");
 
     std::vector<int16_t> first(1000);
@@ -400,16 +400,16 @@ static void test_preroll_ring()
     CHECK(kouki_wake_get_preroll(dst.data(), 300) == 300, "просят 300 — отдают 300");
     CHECK(dst[0] == 10000 + 200 && dst[299] == 10000 + 499, "вернули последние 300 сэмплов по порядку");
 
-    /* Переполнение: 20000 сэмплов при кольце 16000 — остаются последние 16000. */
-    std::vector<int16_t> big(20000);
+    /* Переполнение: 28000 сэмплов при кольце 24000 — остаются последние 24000. */
+    std::vector<int16_t> big(28000);
     for (size_t i = 0; i < big.size(); i++) {
         big[i] = static_cast<int16_t>(i % 30000);
     }
     kouki_wake_feed(big.data(), static_cast<int>(big.size()));
-    CHECK(kouki_wake_get_preroll(dst.data(), static_cast<int>(dst.size())) == 16000,
-          "кольцо не больше 16000 сэмплов");
-    CHECK(dst[0] == static_cast<int16_t>(19999 - 15999) && dst[15999] == static_cast<int16_t>(19999),
-          "в кольце последние 16000 сэмплов");
+    CHECK(kouki_wake_get_preroll(dst.data(), static_cast<int>(dst.size())) == 24000,
+          "кольцо не больше 24000 сэмплов");
+    CHECK(dst[0] == static_cast<int16_t>(27999 - 23999) && dst[23999] == static_cast<int16_t>(27999),
+          "в кольце последние 24000 сэмплов");
 
     kouki_wake_preroll_clear();
     CHECK(kouki_wake_get_preroll(dst.data(), static_cast<int>(dst.size())) == 0, "после clear кольцо пусто");
@@ -468,21 +468,31 @@ static void test_fixture_threshold()
 
     if (kJudge) {
         /*
-         * Двухуровневый режим: слайдер NVS масштабирует ТОЛЬКО порог судьи
-         * (65 -> 80, 10 -> 50), L1 берётся из Kconfig и слайдером не
-         * двигается. Поэтому проверяем именно отображение 65/10 на ветку
-         * решения: судья даёт 0.70 — при пороге 80 это отказ, при 50 хит.
-         * Вход L1 при этом настоящий (mock его не подменяет).
+         * Двухуровневый режим (T131): 3 дискретных профиля в NVS (wake_prof:
+         * 1 = Recall [L1*L2>=0.65], 2 = Стандарт [0.80], 3 = Строгий [0.90]).
+         * При l1=0.90, l2=0.75 произведение = 0.675:
+         *   - профиль 2 (Стандарт, порог 0.80) отклоняет;
+         *   - профиль 1 (Recall, порог 0.65, floor 0.55) подтверждает;
+         *   - профиль 3 (Строгий, порог 0.90) отклоняет.
          */
-        kouki::wake().host_set_judge_mock(true, 0.90f, 0.70f);
-        const int one_step_hits = feed_chunks(make_loud(samples_for_steps(2), 3000));
-        CHECK(one_step_hits == 0, "слайдер 65 (порог L2 80%) отклоняет кандидата с l2=0.70");
+        CHECK(kouki_config_set_wake_profile(2) == ESP_OK, "профиль 2 (Стандарт) принят");
+        kouki::wake().host_set_judge_mock(true, 0.90f, 0.75f);
+        const int std_hits = feed_chunks(make_loud(samples_for_steps(6), 3000));
+        CHECK(std_hits == 0, "профиль 2 (Стандарт) отклоняет кандидата с l1*l2=0.675");
 
-        CHECK(kouki_config_set_wake_threshold(10) == ESP_OK, "порог 10 принят");
+        CHECK(kouki_config_set_wake_profile(1) == ESP_OK, "профиль 1 (Recall) принят");
         wake_mock_advance_us(10500 * 1000);
         kouki_wake_reset();
-        CHECK(feed_chunks(make_loud(samples_for_steps(2), 3000)) == 1,
-              "слайдер 10 (порог L2 50%) подтверждает того же кандидата");
+        CHECK(feed_chunks(make_loud(samples_for_steps(6), 3000)) == 1,
+              "профиль 1 (Recall) подтверждает того же кандидата");
+
+        CHECK(kouki_config_set_wake_profile(3) == ESP_OK, "профиль 3 (Строгий) принят");
+        wake_mock_advance_us(10500 * 1000);
+        kouki_wake_reset();
+        CHECK(feed_chunks(make_loud(samples_for_steps(6), 3000)) == 0,
+              "профиль 3 (Строгий) отклоняет того же кандидата");
+
+        CHECK(kouki_config_set_wake_profile(2) == ESP_OK, "возврат профиля 2");
         kouki::wake().host_set_judge_mock(false, 0.0f, 0.0f);
     } else {
         std::vector<int16_t> bystander = load_wav(repo_root() + "/sim/fixtures/mic/bystander_speech.wav");
@@ -727,11 +737,11 @@ static void test_judge_rejects_candidate()
 
     /* Наполняем кольцо предзаписи осмысленным сигналом: после отказа оно
      * обязано остаться нетронутым (станция продолжает слушать). */
-    const std::vector<int16_t> warmup = make_loud(16000, 3000);
+    const std::vector<int16_t> warmup = make_loud(24000, 3000);
     kouki_wake_feed(warmup.data(), static_cast<int>(warmup.size()));
-    std::vector<int16_t> before(20000, 0);
+    std::vector<int16_t> before(28000, 0);
     const int preroll_before = kouki_wake_get_preroll(before.data(), static_cast<int>(before.size()));
-    CHECK(preroll_before == 16000, "кольцо заполнено перед проверкой");
+    CHECK(preroll_before == 24000, "кольцо заполнено перед проверкой");
 
     /* Счёт окна начинаем с чистого состояния: прогрев выше прокрутил 100
      * кадров и уже дал кандидатов, а нам нужен ровно один. reset() кадры и
@@ -750,9 +760,9 @@ static void test_judge_rejects_candidate()
 
     /* Тихий отказ: кольцо предзаписи цело — иначе начало следующей фразы
      * пропало бы, а станция должна продолжать слушать. */
-    std::vector<int16_t> after(20000, 0);
+    std::vector<int16_t> after(28000, 0);
     const int preroll_after = kouki_wake_get_preroll(after.data(), static_cast<int>(after.size()));
-    CHECK(preroll_after == 16000, "кольцо предзаписи не очищено отказом");
+    CHECK(preroll_after == 24000, "кольцо предзаписи не очищено отказом");
 
     /* FSM не тронут: единственный вход в запись — feed()==true
      * (fsm/states/idle_state.cpp:59-61), а он вернул false. Тон играется при
@@ -1522,7 +1532,7 @@ static void test_telemetry_uploader()
 
     kouki::Wake &w = kouki::wake();
     kouki::WakeTelemetryPool &pool = w.telemetry_pool();
-    kouki::WakeTelemetryUploader &uploader = w.telemetry_uploader();
+    kouki::WakeTelemetryUploader &uploader = w.telemetry().host_uploader();
 
     CHECK(uploader.is_initialized(), "uploader is_initialized == true");
 

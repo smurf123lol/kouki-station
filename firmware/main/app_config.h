@@ -60,6 +60,7 @@ typedef struct {
     uint8_t  wake_th;
     uint8_t  wake_mode;
     uint8_t  wake_combo_th;
+    uint8_t  wake_prof;
 } kouki_config_t;
 
 /* Включен ли режим тишины (без воспроизведения речи). */
@@ -103,6 +104,8 @@ uint8_t kouki_config_get_wake_mode(void);
 esp_err_t kouki_config_set_wake_mode(uint8_t mode);
 uint8_t kouki_config_get_wake_combo_threshold(void);
 esp_err_t kouki_config_set_wake_combo_threshold(uint8_t threshold);
+uint8_t kouki_config_get_wake_profile(void);
+esp_err_t kouki_config_set_wake_profile(uint8_t profile);
 
 /* Сеттеры / валидаторы */
 esp_err_t kouki_config_set_wifi(const char *ssid, const char *pass);

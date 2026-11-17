@@ -163,15 +163,6 @@ esp_err_t Wifi::configure_station()
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &cfg), TAG, "esp_wifi_set_config");
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "esp_wifi_start");
 
-    /* Отключаем энергосбережение модема: в WIFI_PS_MIN_MODEM приёмник засыпает между DTIM beacon (100-200 мс),
-     * а при пробуждении создаёт импульсную просадку по 3.3V (300-400 мА), дающую щелчки 5-8 Гц на микрофоне. */
-    const esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_NONE);
-    if (ps_err != ESP_OK) {
-        ESP_LOGW(TAG, "не удалось отключить Wi-Fi power save: %s", esp_err_to_name(ps_err));
-    } else {
-        ESP_LOGI(TAG, "Wi-Fi power save отключен (WIFI_PS_NONE)");
-    }
-
     /* T95: определяем обрыв AP за 3 с (минимум в IDF для STA) вместо стандартных 6 с */
     const esp_err_t inactive_err = esp_wifi_set_inactive_time(WIFI_IF_STA, 3);
     if (inactive_err != ESP_OK) {

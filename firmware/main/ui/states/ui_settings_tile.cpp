@@ -60,11 +60,13 @@ static void on_wake_sens_changed(lv_event_t* e)
     }
     lv_obj_t* slider = lv_event_get_target(e);
     int32_t val = lv_slider_get_value(slider);
-    kouki_config_set_wake_threshold(static_cast<uint8_t>(val));
+    if (val < 1) val = 1;
+    if (val > 3) val = 3;
+    kouki_config_set_wake_profile(static_cast<uint8_t>(val));
     if (tile != nullptr) {
         tile->update_wake_sens_label(val);
     }
-    ESP_LOGD(TAG, "чувствительность wake-word обновлена в RAM: %ld%%", (long)val);
+    ESP_LOGD(TAG, "профиль wake-word обновлен в RAM: %ld", (long)val);
 }
 
 static void on_wake_sens_released(lv_event_t* e)
@@ -75,9 +77,11 @@ static void on_wake_sens_released(lv_event_t* e)
     }
     lv_obj_t* slider = lv_event_get_target(e);
     int32_t val = lv_slider_get_value(slider);
-    kouki_config_set_wake_threshold(static_cast<uint8_t>(val));
+    if (val < 1) val = 1;
+    if (val > 3) val = 3;
+    kouki_config_set_wake_profile(static_cast<uint8_t>(val));
     kouki_config_save();
-    ESP_LOGI(TAG, "чувствительность wake-word сохранена: %ld%%", (long)val);
+    ESP_LOGI(TAG, "профиль wake-word сохранен: %ld", (long)val);
 }
 
 static void on_silent_toggle(lv_event_t* e)
@@ -180,29 +184,30 @@ SettingsTile::SettingsTile(lv_obj_t* parent, UiStateManager* manager)
     lv_obj_set_style_bg_color(m_wake_sw, lv_color_hex(COLOR_ACCENT), static_cast<uint32_t>(LV_PART_INDICATOR) | static_cast<uint32_t>(LV_STATE_CHECKED));
     lv_obj_add_event_cb(m_wake_sw, on_wake_toggle, LV_EVENT_VALUE_CHANGED, this);
 
-    // Слайдер чувствительности wake-word
-    uint8_t current_sens = kouki_config_get_wake_threshold();
+    // Слайдер профиля wake-word (дискретный на 3 положения)
+    uint8_t current_profile = kouki_config_get_wake_profile();
+    if (current_profile < 1 || current_profile > 3) {
+        current_profile = 2;
+    }
     m_wake_sens_label = lv_label_create(m_scroll_container);
-    char sens_buf[40];
-    snprintf(sens_buf, sizeof(sens_buf), "Порог уверенности: %u%%", (unsigned)current_sens);
-    lv_label_set_text(m_wake_sens_label, sens_buf);
     lv_obj_set_style_text_font(m_wake_sens_label, &font_ru_14, 0);
     lv_obj_set_style_text_color(m_wake_sens_label, lv_color_hex(COLOR_DIM), 0);
 
     m_wake_slider = lv_slider_create(m_scroll_container);
     lv_obj_set_width(m_wake_slider, 270);
-    /* Ниже — чувствительнее (детектор срабатывает на меньшую уверенность). */
-    lv_slider_set_range(m_wake_slider, 35, 90);
-    lv_slider_set_value(m_wake_slider, current_sens, LV_ANIM_OFF);
+    /* 3 дискретных положения: 1 - Recall, 2 - Стандарт, 3 - Строгий */
+    lv_slider_set_range(m_wake_slider, 1, 3);
+    lv_slider_set_value(m_wake_slider, current_profile, LV_ANIM_OFF);
     lv_obj_set_style_bg_color(m_wake_slider, lv_color_hex(COLOR_ACCENT), LV_PART_INDICATOR);
     lv_obj_set_style_bg_color(m_wake_slider, lv_color_hex(COLOR_ACCENT), LV_PART_KNOB);
     lv_obj_add_event_cb(m_wake_slider, on_wake_sens_changed, LV_EVENT_VALUE_CHANGED, this);
     lv_obj_add_event_cb(m_wake_slider, on_wake_sens_released, LV_EVENT_RELEASED, this);
 
-    lv_obj_t* wake_hint = lv_label_create(m_scroll_container);
-    lv_label_set_text(wake_hint, "Меньше — чувствительнее; 65 — баланс");
-    lv_obj_set_style_text_font(wake_hint, &font_ru_14, 0);
-    lv_obj_set_style_text_color(wake_hint, lv_color_hex(COLOR_DIM), 0);
+    m_wake_hint = lv_label_create(m_scroll_container);
+    lv_obj_set_style_text_font(m_wake_hint, &font_ru_14, 0);
+    lv_obj_set_style_text_color(m_wake_hint, lv_color_hex(COLOR_DIM), 0);
+
+    update_wake_sens_label(current_profile);
 
     // 3. Секция: Режим тишины
     lv_obj_t* silent_row = lv_obj_create(m_scroll_container);
@@ -288,10 +293,20 @@ void SettingsTile::update_vol_label(int val)
 
 void SettingsTile::update_wake_sens_label(int val)
 {
+    const char* title = "Профиль: Стандарт";
+    const char* hint = "2: Стандарт — сбалансированная калибровка";
+    if (val == 1) {
+        title = "Профиль: Recall";
+        hint = "1: Recall — для тихой речи и дистанции";
+    } else if (val == 3) {
+        title = "Профиль: Строгий";
+        hint = "3: Строгий — минимум ложных, отсечение ТВ";
+    }
     if (m_wake_sens_label != nullptr) {
-        char buf[40];
-        snprintf(buf, sizeof(buf), "Порог уверенности: %d%%", val);
-        lv_label_set_text(m_wake_sens_label, buf);
+        lv_label_set_text(m_wake_sens_label, title);
+    }
+    if (m_wake_hint != nullptr) {
+        lv_label_set_text(m_wake_hint, hint);
     }
 }
 

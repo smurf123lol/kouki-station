@@ -103,6 +103,7 @@ static int g_wifi_info_calls = 0;
 static bool g_cfg_silent = false;
 static bool g_cfg_wake_en = true;
 static uint8_t g_cfg_wake_th = 75;
+static uint8_t g_cfg_wake_prof = 2;
 static int g_cfg_save_calls = 0;
 static int g_ota_check_calls = 0;
 
@@ -236,6 +237,8 @@ bool kouki_config_get_wake_enabled(void) { return g_cfg_wake_en; }
 esp_err_t kouki_config_set_wake_enabled(bool enabled) { g_cfg_wake_en = enabled; return ESP_OK; }
 uint8_t kouki_config_get_wake_threshold(void) { return g_cfg_wake_th; }
 esp_err_t kouki_config_set_wake_threshold(uint8_t th) { g_cfg_wake_th = th; return ESP_OK; }
+uint8_t kouki_config_get_wake_profile(void) { return g_cfg_wake_prof; }
+esp_err_t kouki_config_set_wake_profile(uint8_t prof) { g_cfg_wake_prof = prof; return ESP_OK; }
 bool kouki_config_is_silent(void) { return g_cfg_silent; }
 void kouki_config_set_silent(bool silent) { g_cfg_silent = silent; }
 esp_err_t kouki_config_save(void) { g_cfg_save_calls++; return ESP_OK; }
@@ -631,12 +634,12 @@ static void test_real_settings_tile_wifi_volume_mutex_and_setup_modal()
                 "kouki_audio_out_lock/unlock balanced");
     TEST_ASSERT(vol_lbl->text == "Громкость: 55%", "Volume label updated");
 
-    // Wake slider: VALUE_CHANGED updates RAM, RELEASED commits to NVS
+    // Wake slider: VALUE_CHANGED updates RAM profile (1..3), RELEASED commits to NVS
     lv_obj_t *wake_slider = scroll_cont->children[4];
     const int cfg_save_before_slider = g_cfg_save_calls;
-    lv_slider_set_value(wake_slider, 70, LV_ANIM_OFF);
+    lv_slider_set_value(wake_slider, 3, LV_ANIM_OFF);
     lv_mock_send_event(wake_slider, LV_EVENT_VALUE_CHANGED);
-    TEST_ASSERT(kouki_config_get_wake_threshold() == 70, "Wake sensitivity RAM updated on VALUE_CHANGED");
+    TEST_ASSERT(kouki_config_get_wake_profile() == 3, "Wake profile RAM updated on VALUE_CHANGED");
     TEST_ASSERT(g_cfg_save_calls == cfg_save_before_slider, "Config NOT saved on VALUE_CHANGED");
     lv_mock_send_event(wake_slider, LV_EVENT_RELEASED);
     TEST_ASSERT(g_cfg_save_calls == cfg_save_before_slider + 1, "Config saved to NVS on RELEASED");

@@ -157,9 +157,17 @@ public:
     /** Конфигурация решающего правила wake-word (T129). */
     const WakeDecisionConfig &decision_config() const { return m_decision_cfg; }
 
-    /** @brief Пул телеметрии сэмплов wake-word (T131). */
-    WakeTelemetryPool &telemetry_pool() { return m_telemetry_pool; }
-    WakeTelemetryUploader &telemetry_uploader() { return m_telemetry_uploader; }
+    /** Применяет пороги из профиля чувствительности (1 - Recall, 2 - Standard, 3 - Lowest FPR). */
+    void apply_profile(uint8_t profile);
+
+    /** Дописывает микрофонный поток в телеметрию активного кандидата. */
+    void feed_audio(const int16_t *mono, size_t count) {
+        m_telemetry.feed_audio(mono, count);
+    }
+
+    /** @brief Телеметрия сэмплов wake-word (T131). */
+    WakeTelemetry &telemetry() { return m_telemetry; }
+    WakeTelemetryPool &telemetry_pool() { return m_telemetry.pool(); }
     void telemetry_flush();
 
     /**
@@ -286,6 +294,7 @@ private:
      */
     bool m_judge_warned = false;
     WakeDecisionConfig m_decision_cfg{};
+    uint8_t m_active_profile = 0;
     int m_step_counter = 0;
     int m_frames_collected = 0;
     int16_t m_frame_peak[kHistoryFrames]{};
@@ -316,9 +325,7 @@ private:
     size_t m_preroll_write = 0;
 
     int copy_preroll_locked(int16_t *dst, int max_samples);
-    WakeTelemetryPool m_telemetry_pool;
-    WakeTelemetryUploader m_telemetry_uploader;
-    uint64_t m_current_telemetry_sample_id = 0;
+    WakeTelemetry m_telemetry;
     int16_t *m_telemetry_preroll_buf = nullptr;
 };
 

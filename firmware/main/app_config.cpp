@@ -42,11 +42,13 @@ void Config::set_defaults()
     m_cfg.wake_th = KOUKI_CONFIG_DEFAULT_WAKE_THRESHOLD;
     m_cfg.wake_mode = KOUKI_CONFIG_DEFAULT_WAKE_MODE;
     m_cfg.wake_combo_th = KOUKI_CONFIG_DEFAULT_WAKE_COMBO_TH;
+    m_cfg.wake_prof = 2;
     m_silent.store(m_cfg.silent, std::memory_order_release);
     m_wake_en.store(m_cfg.wake_en, std::memory_order_release);
     m_wake_th.store(m_cfg.wake_th, std::memory_order_release);
     m_wake_mode.store(m_cfg.wake_mode, std::memory_order_release);
     m_wake_combo_th.store(m_cfg.wake_combo_th, std::memory_order_release);
+    m_wake_prof.store(m_cfg.wake_prof, std::memory_order_release);
 }
 
 esp_err_t Config::init()
@@ -157,11 +159,20 @@ esp_err_t Config::init()
         m_cfg.wake_combo_th = KOUKI_CONFIG_DEFAULT_WAKE_COMBO_TH;
     }
 
+    uint8_t wake_prof_val = 2;
+    if (nvs_get_u8(handle, "wake_prof", &wake_prof_val) == ESP_OK &&
+        wake_prof_val >= 1 && wake_prof_val <= 3) {
+        m_cfg.wake_prof = wake_prof_val;
+    } else {
+        m_cfg.wake_prof = 2;
+    }
+
     m_silent.store(m_cfg.silent, std::memory_order_release);
     m_wake_en.store(m_cfg.wake_en, std::memory_order_release);
     m_wake_th.store(m_cfg.wake_th, std::memory_order_release);
     m_wake_mode.store(m_cfg.wake_mode, std::memory_order_release);
     m_wake_combo_th.store(m_cfg.wake_combo_th, std::memory_order_release);
+    m_wake_prof.store(m_cfg.wake_prof, std::memory_order_release);
 
     nvs_close(handle);
     m_initialized = true;
@@ -386,6 +397,7 @@ esp_err_t Config::save()
     } else {
         nvs_erase_key(handle, "wake_combo_th");
     }
+    ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u8(handle, "wake_prof", m_cfg.wake_prof));
 
     err = nvs_commit(handle);
     nvs_close(handle);
@@ -470,6 +482,21 @@ esp_err_t Config::set_wake_combo_th_nvs(uint8_t combo_th)
     }
     m_wake_combo_th.store(combo_th, std::memory_order_release);
     m_cfg.wake_combo_th = combo_th;
+    return ESP_OK;
+}
+
+uint8_t Config::wake_profile() const
+{
+    return static_cast<uint8_t>(m_wake_prof.load(std::memory_order_acquire));
+}
+
+esp_err_t Config::set_wake_profile(uint8_t profile)
+{
+    if (profile < 1 || profile > 3) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    m_wake_prof.store(profile, std::memory_order_release);
+    m_cfg.wake_prof = profile;
     return ESP_OK;
 }
 
@@ -628,6 +655,16 @@ uint8_t kouki_config_get_wake_combo_threshold(void)
 esp_err_t kouki_config_set_wake_combo_threshold(uint8_t threshold)
 {
     return kouki::config().set_wake_combo_th_nvs(threshold);
+}
+
+uint8_t kouki_config_get_wake_profile(void)
+{
+    return kouki::config().wake_profile();
+}
+
+esp_err_t kouki_config_set_wake_profile(uint8_t profile)
+{
+    return kouki::config().set_wake_profile(profile);
 }
 
 esp_err_t kouki_config_set_wifi(const char *ssid, const char *pass)

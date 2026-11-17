@@ -24,6 +24,7 @@ constexpr uint32_t kWakeTelemetrySampleRateHz = 16000;
 constexpr size_t kWakeTelemetryPreRollSamples = 20000;   // 1250 ms @ 16 kHz
 constexpr size_t kWakeTelemetryPostRollSamples = 12000;  // 750 ms @ 16 kHz
 constexpr size_t kWakeTelemetryTotalSamples = kWakeTelemetryPreRollSamples + kWakeTelemetryPostRollSamples; // 32000 (2.0 s)
+constexpr size_t kWakeTelemetryPcmBytesPerSlot = kWakeTelemetryTotalSamples * sizeof(int16_t); // 64000 bytes
 constexpr size_t kWakeTelemetrySlotCount = 24;
 constexpr uint64_t kWakeTelemetryCooldownMs = 1500;
 
@@ -135,6 +136,11 @@ public:
     uint64_t total_captured() const { return m_total_captured; }
     uint64_t total_dropped_overflow() const { return m_total_dropped_overflow; }
     uint64_t total_cooldown_skipped() const { return m_total_cooldown_skipped; }
+    uint64_t last_trigger_ms() const { return m_last_trigger_ms; }
+    uint64_t active_sample_id() const {
+        return (m_active_slot >= 0 && m_slots) ? m_slots[m_active_slot].header.sample_id : 0;
+    }
+    uint64_t last_sample_id() const { return m_last_created_sample_id; }
 
 #ifndef ESP_PLATFORM
     WakeTelemetrySlot *host_get_slot(size_t index) {
@@ -148,8 +154,12 @@ private:
     int acquire_slot_for_capture(bool &out_overflow_dropped);
 
     WakeTelemetrySlot *m_slots = nullptr;
+    int16_t *m_preroll_ring = nullptr;
+    size_t m_preroll_write = 0;
+    size_t m_preroll_count = 0;
     int m_active_slot = -1;
     uint64_t m_last_trigger_ms = 0;
+    uint64_t m_last_created_sample_id = 0;
     bool m_has_triggered = false;
     uint64_t m_next_sample_id = 1;
     uint32_t m_pending_overflow_flags = 0;
@@ -181,6 +191,10 @@ public:
 
     void trigger_flush();
     size_t flush_batch_sync(bool force = false);
+    void set_thresholds(float l1_th, float l2_th) {
+        m_l1_th = l1_th;
+        m_l2_th = l2_th;
+    }
 
 #ifndef ESP_PLATFORM
     void host_set_voice_idle(bool idle) { m_host_voice_idle = idle; }
@@ -196,12 +210,61 @@ private:
     WakeTelemetryPool &m_pool;
     bool m_initialized = false;
     bool m_stop_requested = false;
+    float m_l1_th = 0.45f;
+    float m_l2_th = 0.80f;
 
 #ifdef ESP_PLATFORM
     TaskHandle_t m_task = nullptr;
 #else
     bool m_host_voice_idle = true;
 #endif
+};
+
+/**
+ * @brief Единый фасад телеметрии wake-word (T131).
+ *
+ * Инкапсулирует пул сэмплов (WakeTelemetryPool) и фоновый аплоадер (WakeTelemetryUploader).
+ * Вся работа со слотами, идентификаторами сэмплов и отправкой изолирована внутри.
+ */
+class WakeTelemetry {
+public:
+    WakeTelemetry(Config &config, Http &http);
+    ~WakeTelemetry();
+
+    bool init();
+    void deinit();
+    void reset();
+
+    /** Дописывает микрофонный поток в активный захватываемый слот. */
+    void feed_audio(const int16_t *samples, size_t count);
+
+    /** Фиксирует обнаружение кандидата L1 и сохраняет предзапись. */
+    void on_l1_candidate(float l1_prob, uint16_t trigger_type,
+                         const int16_t *preroll, size_t preroll_len);
+
+    /** Обновляет вердикт L2 для текущего активного кандидата. */
+    void on_l2_verdict(float l2_prob, bool confirmed);
+
+    /** Обновляет активные пороги профиля для логирования в манифест телеметрии. */
+    void set_thresholds(float l1_th, float l2_th) { m_uploader.set_thresholds(l1_th, l2_th); }
+
+    /** Сброс батча на сервер (фоновый триггер или синхронный). */
+    void trigger_flush();
+    size_t flush_sync(bool force = false);
+
+    size_t ready_count() const { return m_pool.ready_count(); }
+    uint64_t total_captured() const { return m_pool.total_captured(); }
+    uint64_t active_sample_id() const { return m_pool.active_sample_id(); }
+
+    WakeTelemetryPool &pool() { return m_pool; }
+#ifndef ESP_PLATFORM
+    WakeTelemetryUploader &host_uploader() { return m_uploader; }
+#endif
+
+private:
+    WakeTelemetryPool m_pool;
+    WakeTelemetryUploader m_uploader;
+    uint64_t m_current_sample_id{0};
 };
 
 } // namespace kouki

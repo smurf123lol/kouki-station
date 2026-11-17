@@ -581,21 +581,21 @@ static void test_tone_pattern()
     CHECK(g_wake_mute_calls == 0, "volume=0: детектор не подавляется ни разу");
     CHECK(g_wake_mute_last_ms == 0, "volume=0: длительность подавления даже не задана");
 #else
-    // START: один тон 100 мс -> 1600 кадров, стерео = 6400 байт, плюс 80 мс тишины.
+    // START: один тон 100 мс -> 1600 кадров, стерео = 6400 байт, плюс 250 мс тишины.
     kouki_tone_play(KOUKI_TONE_START);
-    CHECK(audio_mock_play_calls() == 1 + 8, "START: данные + 80 мс хвоста (8 блоков)");
+    CHECK(audio_mock_play_calls() == 1 + 25, "START: данные + 250 мс хвоста (25 блоков)");
     CHECK(audio_mock_call(0)->bytes == 6400, "START: 1600 кадров * 2 канала * 2 байта");
     CHECK(!audio_mock_call(0)->silence, "START: звук, не тишина");
     CHECK(audio_mock_call(0)->first[0] == 0, "fade-in: первый сэмпл ровно ноль");
     CHECK(audio_mock_call(0)->first[1] == 0, "правый канал тоже с нуля");
     CHECK(audio_mock_call(1)->silence, "после сигнала идёт продувка тишиной");
     CHECK(g_wake_mute_calls == 1, "детектор подавлен один раз");
-    CHECK(g_wake_mute_last_ms == 250, "подавление на 250 мс");
+    CHECK(g_wake_mute_last_ms == 350, "подавление на 350 мс");
 
     // WAKE: три шага (50 + 40 паузы + 50 мс) -> 140 мс, один блок + хвост.
     audio_mock_reset();
     kouki_tone_play(KOUKI_TONE_WAKE);
-    CHECK(audio_mock_play_calls() == 1 + 8, "WAKE: один блок данных + хвост");
+    CHECK(audio_mock_play_calls() == 1 + 25, "WAKE: один блок данных + хвост");
     CHECK(audio_mock_call(0)->bytes == 140 * 16 * 4, "WAKE: 140 мс стерео");
     CHECK(!audio_mock_call(0)->silence, "WAKE: звук");
 

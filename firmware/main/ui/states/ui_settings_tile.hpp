@@ -27,6 +27,7 @@ private:
     lv_obj_t* m_wake_sw{nullptr};
     lv_obj_t* m_wake_sens_label{nullptr};
     lv_obj_t* m_wake_slider{nullptr};
+    lv_obj_t* m_wake_hint{nullptr};
     lv_obj_t* m_silent_sw{nullptr};
     lv_obj_t* m_wifi_label{nullptr};
     lv_obj_t* m_ota_btn_label{nullptr};

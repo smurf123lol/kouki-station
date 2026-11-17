@@ -265,7 +265,38 @@ bool EvaluateDecision(float p1, float p2, const WakeDecisionConfig &cfg, float *
     }
 }
 
-Wake::Wake(Config &config, Http &http) : m_config(config), m_http(http), m_telemetry_uploader(config, http, m_telemetry_pool) {}
+Wake::Wake(Config &config, Http &http) : m_config(config), m_http(http), m_telemetry(config, http) {}
+
+void Wake::apply_profile(uint8_t profile)
+{
+    m_active_profile = profile;
+    m_decision_cfg.mode = WAKE_DECISION_MULTIPLICATIVE;
+    switch (profile) {
+        case 1: // Recall (тихий голос, дистанция): Rec 80.4%, BG 18.57 FP/h
+            m_decision_cfg.th_l1_invoke = 0.35f;
+            m_decision_cfg.th_l1_nom = 0.35f;
+            m_decision_cfg.th_l2_floor = 0.55f;
+            m_decision_cfg.th_l2_nom = 0.70f;
+            m_decision_cfg.combo_threshold = 0.65f;
+            break;
+        case 3: // Lowest FPR (строгий, защита от ТВ): Rec 65.0%, BG 5.97 FP/h
+            m_decision_cfg.th_l1_invoke = 0.45f;
+            m_decision_cfg.th_l1_nom = 0.45f;
+            m_decision_cfg.th_l2_floor = 0.85f;
+            m_decision_cfg.th_l2_nom = 0.90f;
+            m_decision_cfg.combo_threshold = 0.90f;
+            break;
+        case 2: // Standard (сбалансированный): Rec 73.0%, BG 9.95 FP/h
+        default:
+            m_decision_cfg.th_l1_invoke = 0.40f;
+            m_decision_cfg.th_l1_nom = 0.40f;
+            m_decision_cfg.th_l2_floor = 0.70f;
+            m_decision_cfg.th_l2_nom = 0.80f;
+            m_decision_cfg.combo_threshold = 0.80f;
+            break;
+    }
+    m_telemetry.set_thresholds(m_decision_cfg.th_l1_invoke, m_decision_cfg.combo_threshold);
+}
 
 bool Wake::lock_state()
 {
@@ -510,6 +541,8 @@ esp_err_t Wake::init()
     m_decision_cfg.tau2 = WAKE_CONFIG_TAU2;
     m_decision_cfg.alpha = WAKE_CONFIG_ALPHA;
 
+    apply_profile(m_config.wake_profile());
+
     const uint8_t nvs_mode = m_config.wake_mode_nvs();
     if (nvs_mode <= 5) {
         m_decision_cfg.mode = (WakeDecisionMode)nvs_mode;
@@ -535,11 +568,12 @@ esp_err_t Wake::init()
                             (m_decision_cfg.mode == WAKE_DECISION_LOGIT_BONUS) ? "logit_bonus" : "unknown";
 
     unlock_state();
-    ESP_LOGI(TAG, "детектор «эй гин» готов: два уровня INT8 (l1 %u байт, l2 %u байт), "
-                  "пороги l1 %u%%, l2 %u%% (слайдер NVS %u%%), окно %d с",
+    ESP_LOGI(TAG, "детектор «эй гин» готов: профиль %u, два уровня INT8 (l1 %u байт, l2 %u байт), "
+                  "пороги l1 %.2f, l2 %.2f, combo %.2f, окно %d с",
+             (unsigned)m_config.wake_profile(),
              (unsigned)WAKE_L1_MODEL_LEN, (unsigned)WAKE_L2_MODEL_LEN,
-             (unsigned)CONFIG_KOUKI_WAKE_L1_THRESHOLD, (unsigned)l2_pct,
-             (unsigned)m_config.wake_threshold(), 1);
+             (double)m_decision_cfg.th_l1_nom, (double)m_decision_cfg.th_l2_nom,
+             (double)m_decision_cfg.combo_threshold, 1);
     ESP_LOGI(TAG, "wake: режим %s -> %s (combo %.2f, floor %.2f)",
              source_str, mode_full, (double)m_decision_cfg.combo_threshold, (double)m_decision_cfg.th_l2_floor);
 #else
@@ -553,8 +587,7 @@ esp_err_t Wake::init()
        на пороге 65 % они дают ложный хит. Глушим детектор, пока тракт не уляжется. */
     mute(10000);
 
-    m_telemetry_pool.init();
-    m_telemetry_uploader.init();
+    m_telemetry.init();
 #ifdef ESP_PLATFORM
     if (!m_telemetry_preroll_buf) {
         m_telemetry_preroll_buf = (int16_t *)heap_caps_malloc(
@@ -573,8 +606,7 @@ esp_err_t Wake::init()
 
 void Wake::deinit()
 {
-    m_telemetry_uploader.deinit();
-    m_telemetry_pool.deinit();
+    m_telemetry.deinit();
     if (m_telemetry_preroll_buf) {
         free(m_telemetry_preroll_buf);
         m_telemetry_preroll_buf = nullptr;
@@ -763,8 +795,6 @@ bool Wake::feed(const int16_t *pcm, int samples)
         }
     }
 
-    m_telemetry_pool.push_audio(pcm, samples);
-
     if (!lock_state()) {
         return false;
     }
@@ -777,16 +807,10 @@ bool Wake::feed(const int16_t *pcm, int samples)
 
     bool detected = false;
 #if defined(CONFIG_KOUKI_WAKE_JUDGE_ENABLED)
-    /* Шкала порогов — ПРОЦЕНТЫ вероятности, как у KOUKI_WAKE_THRESHOLD и
-     * слайдера NVS: 90 в Kconfig означает prob >= 0.90. Сравнение делаем в
-     * долях, поделив конфиг на 100 один раз на вызов feed(). */
-    const float l1_threshold = (float)CONFIG_KOUKI_WAKE_L1_THRESHOLD / 100.0f;
-    /* Слайдер NVS в двухуровневом режиме масштабирует порог судьи (спека §7),
-     * L1 берётся только из Kconfig: второго слайдера в UI нет. */
-    const uint8_t l2_nvs = m_config.wake_threshold();
-    const float l2_threshold = (float)l2_threshold_percent(l2_nvs) / 100.0f;
-    m_decision_cfg.th_l1_nom = l1_threshold;
-    m_decision_cfg.th_l2_nom = l2_threshold;
+    const uint8_t cur_prof = m_config.wake_profile();
+    if (cur_prof != m_active_profile) {
+        apply_profile(cur_prof);
+    }
 #else
     const float threshold = (float)m_config.wake_threshold() / 100.0f;
 #endif
@@ -853,7 +877,7 @@ bool Wake::feed(const int16_t *pcm, int samples)
                 const bool decision = EvaluateDecision(m_trigger_l1_prob, p2_max, m_decision_cfg, &score);
 
                 // Фиксация вердикта L2 в слоте телеметрии (T131)
-                m_telemetry_pool.update_l2_result(m_current_telemetry_sample_id, p2_max, decision);
+                m_telemetry.on_l2_verdict(p2_max, decision);
 
                 const float l1_logged = m_trigger_l1_prob;
                 if (decision) {
@@ -971,13 +995,7 @@ bool Wake::feed(const int16_t *pcm, int samples)
                 const int preroll_copied = (m_telemetry_preroll_buf != nullptr)
                     ? copy_preroll_locked(m_telemetry_preroll_buf, (int)kWakeTelemetryPreRollSamples)
                     : 0;
-#ifdef ESP_PLATFORM
-                const uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000ULL);
-#else
-                const uint64_t now_ms = (uint64_t)m_frames_collected * 10ULL;
-#endif
-                m_current_telemetry_sample_id = m_telemetry_pool.on_l1_trigger(
-                    now_ms,
+                m_telemetry.on_l1_candidate(
                     l1_prob,
                     WAKE_TRIGGER_TYPE_L1_ONLY,
                     m_telemetry_preroll_buf,
@@ -1019,16 +1037,13 @@ bool Wake::feed(const int16_t *pcm, int samples)
 #else
                     const uint64_t now_ms = (uint64_t)m_frames_collected * 10ULL;
 #endif
-                    const uint64_t s_id = m_telemetry_pool.on_l1_trigger(
-                        now_ms,
+                    m_telemetry.on_l1_candidate(
                         prob,
                         WAKE_TRIGGER_TYPE_L2_CONFIRMED,
                         m_telemetry_preroll_buf,
                         (size_t)preroll_copied
                     );
-                    if (s_id > 0) {
-                        m_telemetry_pool.update_l2_result(s_id, prob, true);
-                    }
+                    m_telemetry.on_l2_verdict(prob, true);
                 }
 #endif
             }
@@ -1042,9 +1057,9 @@ bool Wake::feed(const int16_t *pcm, int samples)
 void Wake::telemetry_flush()
 {
 #ifdef ESP_PLATFORM
-    m_telemetry_uploader.trigger_flush();
+    m_telemetry.trigger_flush();
 #else
-    m_telemetry_uploader.flush_batch_sync(true);
+    m_telemetry.flush_sync(true);
 #endif
 }
 

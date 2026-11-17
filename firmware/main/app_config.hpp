@@ -57,6 +57,8 @@ public:
     esp_err_t set_wake_mode(uint8_t mode) { return set_wake_mode_nvs(mode); }
     uint8_t wake_combo_threshold() const { return wake_combo_th_nvs(); }
     esp_err_t set_wake_combo_threshold(uint8_t th) { return set_wake_combo_th_nvs(th); }
+    uint8_t wake_profile() const;
+    esp_err_t set_wake_profile(uint8_t profile);
 
     bool is_silent() const;
     void set_silent(bool silent);
@@ -89,6 +91,7 @@ private:
     std::atomic<uint32_t> m_wake_th;
     std::atomic<uint32_t> m_wake_mode;
     std::atomic<uint32_t> m_wake_combo_th;
+    std::atomic<uint32_t> m_wake_prof;
 };
 
 /**

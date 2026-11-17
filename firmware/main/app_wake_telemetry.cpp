@@ -7,11 +7,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <sys/time.h>
 
 #ifdef ESP_PLATFORM
 #include "app_voice.h"
 #include "app_wifi.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/task.h"
 static const char *const TAG = "kouki.wake_telem";
 #endif
@@ -89,8 +91,26 @@ bool WakeTelemetryPool::init()
 #endif
 
     std::memset(m_slots, 0, total_bytes);
+
+    const size_t preroll_bytes = sizeof(int16_t) * kWakeTelemetryPreRollSamples;
+#ifdef ESP_PLATFORM
+    m_preroll_ring = static_cast<int16_t *>(
+        heap_caps_malloc(preroll_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!m_preroll_ring) {
+        m_preroll_ring = static_cast<int16_t *>(std::malloc(preroll_bytes));
+    }
+#else
+    m_preroll_ring = static_cast<int16_t *>(std::malloc(preroll_bytes));
+#endif
+    if (m_preroll_ring) {
+        std::memset(m_preroll_ring, 0, preroll_bytes);
+    }
+    m_preroll_write = 0;
+    m_preroll_count = 0;
+
     m_active_slot = -1;
     m_last_trigger_ms = 0;
+    m_last_created_sample_id = 0;
     m_has_triggered = false;
     m_next_sample_id = 1;
     m_pending_overflow_flags = 0;
@@ -116,6 +136,16 @@ void WakeTelemetryPool::deinit()
 #endif
         m_slots = nullptr;
     }
+    if (m_preroll_ring) {
+#ifdef ESP_PLATFORM
+        heap_caps_free(m_preroll_ring);
+#else
+        std::free(m_preroll_ring);
+#endif
+        m_preroll_ring = nullptr;
+    }
+    m_preroll_write = 0;
+    m_preroll_count = 0;
     m_active_slot = -1;
 
     unlock();
@@ -139,6 +169,7 @@ void WakeTelemetryPool::reset()
     }
     m_active_slot = -1;
     m_last_trigger_ms = 0;
+    m_last_created_sample_id = 0;
     m_has_triggered = false;
     m_pending_overflow_flags = 0;
 
@@ -199,17 +230,24 @@ uint64_t WakeTelemetryPool::on_l1_trigger(uint64_t now_ms,
         return 0;
     }
 
+    // Если сейчас уже идёт активный захват в слот — связываем последующий L2-инференс
+    // с активным слотом, не теряя ID сэмпла и обновляя оценку L1 при необходимости!
+    if (m_active_slot >= 0) {
+        WakeTelemetrySlot &s = m_slots[m_active_slot];
+        if (l1_prob > s.header.l1_prob) {
+            s.header.l1_prob = l1_prob;
+        }
+        const uint64_t active_id = s.header.sample_id;
+        unlock();
+        return active_id;
+    }
+
     // Защита от дребезга (cooldown)
     if (m_has_triggered && (now_ms - m_last_trigger_ms) < m_cooldown_ms) {
         m_total_cooldown_skipped++;
+        const uint64_t last_id = m_last_created_sample_id;
         unlock();
-        return 0;
-    }
-
-    // Если сейчас уже идёт активный захват в слот — даём ему завершиться
-    if (m_active_slot >= 0) {
-        unlock();
-        return 0;
+        return last_id;
     }
 
     bool overflow_dropped = false;
@@ -221,9 +259,19 @@ uint64_t WakeTelemetryPool::on_l1_trigger(uint64_t now_ms,
 
     WakeTelemetrySlot &s = m_slots[idx];
     std::memset(&s.header, 0, sizeof(s.header));
-    const uint64_t sample_id = m_next_sample_id++;
+
+    struct timeval tv{};
+    gettimeofday(&tv, nullptr);
+    uint64_t unix_ms = 0;
+    if (tv.tv_sec > 1700000000) {
+        unix_ms = static_cast<uint64_t>(tv.tv_sec) * 1000ULL + static_cast<uint64_t>(tv.tv_usec / 1000);
+    }
+    const uint64_t sample_id = (unix_ms > 0)
+        ? (unix_ms * 100ULL + (m_next_sample_id++ % 100ULL))
+        : (now_ms * 100ULL + (m_next_sample_id++ % 100ULL));
+
     s.header.sample_id = sample_id;
-    s.header.ts_ms = now_ms;
+    s.header.ts_ms = (unix_ms > 0) ? unix_ms : now_ms;
     s.header.l1_prob = l1_prob;
     s.header.trigger_type = trigger_type;
     s.header.decision_flags = WAKE_DECISION_FLAG_L1_TRIGGERED | m_pending_overflow_flags;
@@ -231,16 +279,31 @@ uint64_t WakeTelemetryPool::on_l1_trigger(uint64_t now_ms,
         s.header.decision_flags |= WAKE_DECISION_FLAG_OVERFLOW_DROPPED;
     }
     m_pending_overflow_flags = 0;
-
-    // Копирование pre-roll (до 8000 сэмплов = 500 мс)
-    const size_t copy_samples = std::min(pre_roll_len, kWakeTelemetryPreRollSamples);
-    if (copy_samples < kWakeTelemetryPreRollSamples) {
-        std::memset(s.pcm, 0, (kWakeTelemetryPreRollSamples - copy_samples) * sizeof(int16_t));
-    }
-    if (pre_roll_src && copy_samples > 0) {
+    m_last_created_sample_id = sample_id;
+    if (m_preroll_ring && m_preroll_count > 0) {
+        const size_t n = std::min(m_preroll_count, kWakeTelemetryPreRollSamples);
+        if (n < kWakeTelemetryPreRollSamples) {
+            std::memset(s.pcm, 0, (kWakeTelemetryPreRollSamples - n) * sizeof(int16_t));
+        }
+        const size_t start = (m_preroll_write + kWakeTelemetryPreRollSamples - n) % kWakeTelemetryPreRollSamples;
+        const size_t first = kWakeTelemetryPreRollSamples - start;
+        int16_t *dst = s.pcm + (kWakeTelemetryPreRollSamples - n);
+        if (n <= first) {
+            std::memcpy(dst, m_preroll_ring + start, n * sizeof(int16_t));
+        } else {
+            std::memcpy(dst, m_preroll_ring + start, first * sizeof(int16_t));
+            std::memcpy(dst + first, m_preroll_ring, (n - first) * sizeof(int16_t));
+        }
+    } else if (pre_roll_src && pre_roll_len > 0) {
+        const size_t copy_samples = std::min(pre_roll_len, kWakeTelemetryPreRollSamples);
+        if (copy_samples < kWakeTelemetryPreRollSamples) {
+            std::memset(s.pcm, 0, (kWakeTelemetryPreRollSamples - copy_samples) * sizeof(int16_t));
+        }
         std::memcpy(s.pcm + (kWakeTelemetryPreRollSamples - copy_samples),
                     pre_roll_src + (pre_roll_len - copy_samples),
                     copy_samples * sizeof(int16_t));
+    } else {
+        std::memset(s.pcm, 0, kWakeTelemetryPreRollSamples * sizeof(int16_t));
     }
 
     s.write_offset = kWakeTelemetryPreRollSamples;
@@ -256,7 +319,7 @@ uint64_t WakeTelemetryPool::on_l1_trigger(uint64_t now_ms,
 
 void WakeTelemetryPool::push_audio(const int16_t *samples, size_t count)
 {
-    if (!samples || count == 0 || m_active_slot < 0) {
+    if (!samples || count == 0) {
         return;
     }
 
@@ -264,26 +327,42 @@ void WakeTelemetryPool::push_audio(const int16_t *samples, size_t count)
         return;
     }
 
-    if (!m_slots || m_active_slot < 0) {
-        unlock();
-        return;
+    // 1. Всегда наполняем автономный непрерывный кольцевой буфер предзаписи
+    if (m_preroll_ring) {
+        size_t n = count;
+        const int16_t *src = samples;
+        while (n > 0) {
+            const size_t space = kWakeTelemetryPreRollSamples - m_preroll_write;
+            const size_t take = (n < space) ? n : space;
+            std::memcpy(m_preroll_ring + m_preroll_write, src, take * sizeof(int16_t));
+            m_preroll_write = (m_preroll_write + take) % kWakeTelemetryPreRollSamples;
+            if (m_preroll_count < kWakeTelemetryPreRollSamples) {
+                m_preroll_count += take;
+                if (m_preroll_count > kWakeTelemetryPreRollSamples) {
+                    m_preroll_count = kWakeTelemetryPreRollSamples;
+                }
+            }
+            src += take;
+            n -= take;
+        }
     }
 
-    WakeTelemetrySlot &s = m_slots[m_active_slot];
-    if (s.state != WakeTelemetrySlotState::CAPTURING) {
-        m_active_slot = -1;
-        unlock();
-        return;
-    }
+    // 2. Если идёт активный захват хвоста (post-roll) — дописываем в активный слот
+    if (m_slots && m_active_slot >= 0) {
+        WakeTelemetrySlot &s = m_slots[m_active_slot];
+        if (s.state == WakeTelemetrySlotState::CAPTURING) {
+            const size_t remaining = kWakeTelemetryTotalSamples - s.write_offset;
+            const size_t to_copy = std::min(remaining, count);
+            std::memcpy(s.pcm + s.write_offset, samples, to_copy * sizeof(int16_t));
+            s.write_offset += to_copy;
 
-    const size_t remaining = kWakeTelemetryTotalSamples - s.write_offset;
-    const size_t to_copy = std::min(remaining, count);
-    std::memcpy(s.pcm + s.write_offset, samples, to_copy * sizeof(int16_t));
-    s.write_offset += to_copy;
-
-    if (s.write_offset >= kWakeTelemetryTotalSamples) {
-        s.state = WakeTelemetrySlotState::READY;
-        m_active_slot = -1;
+            if (s.write_offset >= kWakeTelemetryTotalSamples) {
+                s.state = WakeTelemetrySlotState::READY;
+                m_active_slot = -1;
+            }
+        } else {
+            m_active_slot = -1;
+        }
     }
 
     unlock();
@@ -291,10 +370,6 @@ void WakeTelemetryPool::push_audio(const int16_t *samples, size_t count)
 
 void WakeTelemetryPool::update_l2_result(uint64_t sample_id, float l2_prob, bool confirmed)
 {
-    if (sample_id == 0) {
-        return;
-    }
-
     if (!lock()) {
         return;
     }
@@ -304,13 +379,31 @@ void WakeTelemetryPool::update_l2_result(uint64_t sample_id, float l2_prob, bool
         return;
     }
 
+    // Если sample_id == 0, но L2 подтвердил хит — связываем с активным или последним слотом
+    if (sample_id == 0 && confirmed) {
+        if (m_active_slot >= 0) {
+            sample_id = m_slots[m_active_slot].header.sample_id;
+        } else if (m_last_created_sample_id > 0) {
+            sample_id = m_last_created_sample_id;
+        }
+    }
+
+    if (sample_id == 0) {
+        unlock();
+        return;
+    }
+
     for (size_t i = 0; i < kWakeTelemetrySlotCount; ++i) {
         if (m_slots[i].state != WakeTelemetrySlotState::FREE &&
             m_slots[i].header.sample_id == sample_id) {
-            m_slots[i].header.l2_prob = l2_prob;
             if (confirmed) {
+                if (l2_prob > m_slots[i].header.l2_prob || !(m_slots[i].header.decision_flags & WAKE_DECISION_FLAG_L2_CONFIRMED)) {
+                    m_slots[i].header.l2_prob = l2_prob;
+                }
                 m_slots[i].header.decision_flags |= WAKE_DECISION_FLAG_L2_CONFIRMED;
                 m_slots[i].header.trigger_type = WAKE_TRIGGER_TYPE_L2_CONFIRMED;
+            } else if (!(m_slots[i].header.decision_flags & WAKE_DECISION_FLAG_L2_CONFIRMED)) {
+                m_slots[i].header.l2_prob = l2_prob;
             }
             break;
         }
@@ -531,7 +624,16 @@ size_t WakeTelemetryUploader::flush_batch_sync(bool force)
         return 0;
     }
 
-    if (!force && m_pool.ready_count() < 4) {
+    uint64_t now_ms = 0;
+#ifdef ESP_PLATFORM
+    now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+#endif
+    const bool idle_timeout = (m_pool.ready_count() > 0 &&
+                               m_pool.last_trigger_ms() > 0 &&
+                               now_ms >= m_pool.last_trigger_ms() &&
+                               (now_ms - m_pool.last_trigger_ms()) >= 15000);
+
+    if (!force && m_pool.ready_count() < 4 && !idle_timeout) {
         return 0;
     }
 
@@ -562,14 +664,17 @@ size_t WakeTelemetryUploader::flush_batch_sync(bool force)
         const auto &hdr = batch[i]->header;
         const char *trig = (hdr.trigger_type == WAKE_TRIGGER_TYPE_L2_CONFIRMED) ? "L2_TRIGGER" : "L1_ONLY";
         int written = snprintf(manifest + m_pos, sizeof(manifest) - m_pos,
-            R"(%s{"sample_id":"%llu","part_name":"audio_%u","trigger":"%s","l1_score":%.3f,"l2_score":%.3f,"l1_threshold":0.45,"l2_threshold":0.75,"captured_at_unix_ms":%llu,"sample_rate":16000,"bits_per_sample":16,"channels":1,"pcm_byte_length":48000})",
+            R"(%s{"sample_id":"%llu","part_name":"audio_%u","trigger":"%s","l1_score":%.3f,"l2_score":%.3f,"l1_threshold":%.2f,"l2_threshold":%.2f,"captured_at_unix_ms":%llu,"sample_rate":16000,"bits_per_sample":16,"channels":1,"pcm_byte_length":%zu})",
             (i > 0) ? "," : "",
             (unsigned long long)hdr.sample_id,
             (unsigned)i,
             trig,
             hdr.l1_prob,
             hdr.l2_prob,
-            (unsigned long long)hdr.ts_ms
+            m_l1_th,
+            m_l2_th,
+            (unsigned long long)hdr.ts_ms,
+            kWakeTelemetryPcmBytesPerSlot
         );
         if (written > 0 && m_pos + written < (int)sizeof(manifest)) {
             m_pos += written;
@@ -699,6 +804,68 @@ size_t WakeTelemetryUploader::flush_batch_sync(bool force)
         esp_http_client_cleanup(client);
         return 0;
     }
+}
+
+// ------------------------------------------------------------- WakeTelemetry ---
+
+WakeTelemetry::WakeTelemetry(Config &config, Http &http)
+    : m_pool(), m_uploader(config, http, m_pool)
+{
+}
+
+WakeTelemetry::~WakeTelemetry()
+{
+    deinit();
+}
+
+bool WakeTelemetry::init()
+{
+    bool ok = m_pool.init();
+    ok = ok && m_uploader.init();
+    return ok;
+}
+
+void WakeTelemetry::deinit()
+{
+    m_uploader.deinit();
+    m_pool.deinit();
+}
+
+void WakeTelemetry::reset()
+{
+    m_pool.reset();
+    m_current_sample_id = 0;
+}
+
+void WakeTelemetry::feed_audio(const int16_t *samples, size_t count)
+{
+    m_pool.push_audio(samples, count);
+}
+
+void WakeTelemetry::on_l1_candidate(float l1_prob, uint16_t trigger_type,
+                                    const int16_t *preroll, size_t preroll_len)
+{
+#ifdef ESP_PLATFORM
+    const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000ULL);
+#else
+    const uint64_t now_ms = 0;
+#endif
+    m_current_sample_id = m_pool.on_l1_trigger(now_ms, l1_prob, trigger_type, preroll, preroll_len);
+}
+
+void WakeTelemetry::on_l2_verdict(float l2_prob, bool confirmed)
+{
+    m_pool.update_l2_result(m_current_sample_id, l2_prob, confirmed);
+}
+
+void WakeTelemetry::trigger_flush()
+{
+    m_uploader.trigger_flush();
+}
+
+size_t WakeTelemetry::flush_sync(bool force)
+{
+    return m_uploader.flush_batch_sync(force);
 }
 
 } // namespace kouki
