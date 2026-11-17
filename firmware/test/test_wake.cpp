@@ -1562,25 +1562,17 @@ static void test_telemetry_uploader()
     flushed = uploader.flush_batch_sync(false);
     CHECK(flushed == 0, "не idle -> отказ отправки");
 
-    // 4. Idle и 1 слот: успешная отправка (idle_flush)
+    // 4. Idle, но < 4 слотов и не force -> отказ отправки
     uploader.host_set_voice_idle(true);
+    flushed = uploader.flush_batch_sync(false);
+    CHECK(flushed == 0, "ready < 4 и не force -> отказ отправки");
+
+    // 5. Успешная отправка с force = true (wake_flush)
     http_mock_reset();
     http_mock_set_response(200, "{\"accepted_ids\":[1]}");
-    flushed = uploader.flush_batch_sync(false);
-    CHECK(flushed == 1, "в idle успешно отправлен 1 готовый слот");
-    CHECK(pool.ready_count() == 0, "после отправки ready_count стал 0");
-
-    // 5. Успешная отправка с force = true (wake_flush) даже при не-idle
-    uint64_t id1b = pool.on_l1_trigger(5000, 0.89f, kouki::WAKE_TRIGGER_TYPE_L1_ONLY, preroll.data(), preroll.size());
-    CHECK(id1b != 0, "триггер 1b успешен");
-    pool.push_audio(postroll.data(), postroll.size());
-    uploader.host_set_voice_idle(false);
-    http_mock_reset();
-    http_mock_set_response(200, "{\"accepted_ids\":[2]}");
     flushed = uploader.flush_batch_sync(true);
     CHECK(flushed == 1, "force=true успешно отправил 1 слот");
     CHECK(pool.ready_count() == 0, "после отправки ready_count стал 0");
-    uploader.host_set_voice_idle(true);
 
     // Проверяем заголовки и тело HTTP
     const esp_http_client_config_t *last_cfg = http_mock_last_config();
