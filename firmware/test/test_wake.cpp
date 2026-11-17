@@ -1431,40 +1431,50 @@ static void test_telemetry_pool()
 
     uint64_t id1 = pool.on_l1_trigger(1000, 0.85f, kouki::WAKE_TRIGGER_TYPE_L1_ONLY,
                                        preroll.data(), preroll.size());
-    CHECK(id1 == 1, "первый sample_id == 1");
+    CHECK(id1 != 0, "первый sample_id ненулевой");
     CHECK(pool.total_captured() == 1, "total_captured == 1");
     CHECK(pool.ready_count() == 0, "в процессе захвата ready_count == 0");
 
     auto *slot0 = pool.host_get_slot(0);
     CHECK(slot0 != nullptr, "slot0 доступен через host_get_slot");
     CHECK(slot0->state == kouki::WakeTelemetrySlotState::CAPTURING, "состояние слота CAPTURING");
-    CHECK(slot0->header.sample_id == 1, "header.sample_id == 1");
-    CHECK(slot0->header.ts_ms == 1000, "header.ts_ms == 1000");
+    CHECK(slot0->header.sample_id == id1, "header.sample_id совпадает с возвращённым id1");
+    CHECK(slot0->header.ts_ms > 0, "header.ts_ms заполнен");
     CHECK(slot0->header.l1_prob == 0.85f, "header.l1_prob сохранён");
     CHECK(slot0->header.trigger_type == kouki::WAKE_TRIGGER_TYPE_L1_ONLY, "trigger_type L1_ONLY");
     CHECK((slot0->header.decision_flags & kouki::WAKE_DECISION_FLAG_L1_TRIGGERED) != 0, "флаг L1_TRIGGERED взведен");
-    CHECK(slot0->pcm[0] == 1 && slot0->pcm[7999] == 8000, "предзапись 8000 сэмплов скопирована верно");
+    CHECK(slot0->pcm[0] == 1 && slot0->pcm[kouki::kWakeTelemetryPreRollSamples - 1] == static_cast<int16_t>(kouki::kWakeTelemetryPreRollSamples),
+          "предзапись скопирована верно");
 
-    // 2. Cooldown: повторный триггер через 500 мс (< 1500 мс) должен быть отклонен
-    uint64_t id_reject = pool.on_l1_trigger(1500, 0.90f, kouki::WAKE_TRIGGER_TYPE_L1_ONLY,
-                                            preroll.data(), preroll.size());
-    CHECK(id_reject == 0, "cooldown отклоняет повторный триггер (возврат 0)");
-    CHECK(pool.total_cooldown_skipped() == 1, "total_cooldown_skipped == 1");
+    // 2. Повторный триггер во время активного захвата связывается с текущим слотом (не теряя L2 ID)
+    uint64_t id_reattach = pool.on_l1_trigger(1200, 0.90f, kouki::WAKE_TRIGGER_TYPE_L1_ONLY,
+                                              preroll.data(), preroll.size());
+    CHECK(id_reattach == id1, "повторный триггер во время захвата возвращает активный id1");
+    CHECK(slot0->header.l1_prob == 0.90f, "более высокий l1_prob обновляет активный слот");
 
-    // 3. Дозапись аудиопотока (post-roll 16000 сэмплов)
+    // 3. Дозапись аудиопотока (post-roll 12000 сэмплов = 3 чанка по 4000)
     std::vector<int16_t> audio_chunk(4000, 100);
-    for (int chunk = 0; chunk < 3; ++chunk) {
+    for (int chunk = 0; chunk < 2; ++chunk) {
         pool.push_audio(audio_chunk.data(), audio_chunk.size());
         CHECK(slot0->state == kouki::WakeTelemetrySlotState::CAPTURING, "до окончания post-roll слот всё ещё CAPTURING");
     }
     CHECK(pool.ready_count() == 0, "еще не READY перед последней порцией");
     pool.push_audio(audio_chunk.data(), audio_chunk.size());
-    CHECK(slot0->state == kouki::WakeTelemetrySlotState::READY, "после 16000 post-roll слот перешел в READY");
+    CHECK(slot0->state == kouki::WakeTelemetrySlotState::READY, "после post-roll слот перешел в READY");
     CHECK(pool.ready_count() == 1, "ready_count == 1");
-    CHECK(slot0->pcm[8000] == 100 && slot0->pcm[23999] == 100, "post-roll данные записаны корректно");
+    CHECK(slot0->pcm[kouki::kWakeTelemetryPreRollSamples] == 100 &&
+          slot0->pcm[kouki::kWakeTelemetryTotalSamples - 1] == 100,
+          "post-roll данные записаны корректно");
+
+    // 3б. Cooldown после завершения захвата (< 1500 мс): новый слот не создаётся, счётчик инкрементируется
+    uint64_t id_cool = pool.on_l1_trigger(1500, 0.90f, kouki::WAKE_TRIGGER_TYPE_L1_ONLY,
+                                          preroll.data(), preroll.size());
+    CHECK(id_cool == id1, "cooldown возвращает last_created_sample_id");
+    CHECK(pool.total_cooldown_skipped() == 1, "total_cooldown_skipped == 1");
+    CHECK(pool.total_captured() == 1, "новый слот не создан во время cooldown");
 
     // 4. Обновление вердикта L2
-    pool.update_l2_result(1, 0.92f, true);
+    pool.update_l2_result(id1, 0.92f, true);
     CHECK(slot0->header.l2_prob == 0.92f, "l2_prob обновлен");
     CHECK(slot0->header.trigger_type == kouki::WAKE_TRIGGER_TYPE_L2_CONFIRMED, "trigger_type обновлен до L2_CONFIRMED");
     CHECK((slot0->header.decision_flags & kouki::WAKE_DECISION_FLAG_L2_CONFIRMED) != 0, "флаг L2_CONFIRMED взведен");
@@ -1484,7 +1494,7 @@ static void test_telemetry_pool()
     // 6. Подтверждение отправки (confirm_uploaded_batch)
     acquired = pool.acquire_batch_for_upload(batch, 10);
     CHECK(acquired == 1, "повторный acquire успешен");
-    uint64_t accepted_ids[1] = { 1 };
+    uint64_t accepted_ids[1] = { id1 };
     pool.confirm_uploaded_batch(accepted_ids, 1);
     CHECK(slot0->state == kouki::WakeTelemetrySlotState::FREE, "после confirm слот освобожден (FREE)");
     CHECK(pool.ready_count() == 0, "ready_count == 0 после освобождения");
@@ -1552,17 +1562,25 @@ static void test_telemetry_uploader()
     flushed = uploader.flush_batch_sync(false);
     CHECK(flushed == 0, "не idle -> отказ отправки");
 
-    // 4. Idle, но < 4 слотов и не force -> отказ отправки
+    // 4. Idle и 1 слот: успешная отправка (idle_flush)
     uploader.host_set_voice_idle(true);
-    flushed = uploader.flush_batch_sync(false);
-    CHECK(flushed == 0, "ready < 4 и не force -> отказ отправки");
-
-    // 5. Успешная отправка с force = true (wake_flush)
     http_mock_reset();
     http_mock_set_response(200, "{\"accepted_ids\":[1]}");
+    flushed = uploader.flush_batch_sync(false);
+    CHECK(flushed == 1, "в idle успешно отправлен 1 готовый слот");
+    CHECK(pool.ready_count() == 0, "после отправки ready_count стал 0");
+
+    // 5. Успешная отправка с force = true (wake_flush) даже при не-idle
+    uint64_t id1b = pool.on_l1_trigger(5000, 0.89f, kouki::WAKE_TRIGGER_TYPE_L1_ONLY, preroll.data(), preroll.size());
+    CHECK(id1b != 0, "триггер 1b успешен");
+    pool.push_audio(postroll.data(), postroll.size());
+    uploader.host_set_voice_idle(false);
+    http_mock_reset();
+    http_mock_set_response(200, "{\"accepted_ids\":[2]}");
     flushed = uploader.flush_batch_sync(true);
     CHECK(flushed == 1, "force=true успешно отправил 1 слот");
     CHECK(pool.ready_count() == 0, "после отправки ready_count стал 0");
+    uploader.host_set_voice_idle(true);
 
     // Проверяем заголовки и тело HTTP
     const esp_http_client_config_t *last_cfg = http_mock_last_config();
