@@ -267,7 +267,7 @@ void Tone::play(kouki_tone_t tone)
      * в кольцевом буфере.
      */
     const int bytes = (int)(frames * 2u * sizeof(int16_t));
-    const esp_err_t play_err = m_audio.play_with_tail(pcm, bytes, 80, portMAX_DELAY);
+    const esp_err_t play_err = m_audio.play_with_tail(pcm, bytes, 250, portMAX_DELAY);
 
     /* esp_audio_play пишет в кодек блокирующе — буферу он больше не нужен. */
     free(pcm);
@@ -276,8 +276,8 @@ void Tone::play(kouki_tone_t tone)
         ESP_LOGE(TAG, "кодек не принял сигнал: %s", esp_err_to_name(play_err));
     }
 
-    /* После любого звукового сигнала подавляем детектор на 250 мс для защиты от эха */
-    kouki_wake_mute(250);
+    /* После любого звукового сигнала подавляем детектор на 350 мс для защиты от эха и продувки */
+    kouki_wake_mute(350);
 }
 
 Tone &tone()

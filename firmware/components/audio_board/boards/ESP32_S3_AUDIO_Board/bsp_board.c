@@ -275,6 +275,8 @@ static esp_err_t bsp_i2s_init(i2s_port_t i2s_num, uint32_t sample_rate, int chan
     }
 
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(i2s_num, I2S_ROLE_MASTER);
+    chan_cfg.auto_clear_after_cb = true;
+    chan_cfg.auto_clear_before_cb = true;
 #if defined(CONFIG_KOUKI_SIM_MIC)
     // kouki: esp32sim не двигает слейв-приём. В full-duplex IDF принудительно делает
     // RX слейвом (i2s_std.c:125-133: «Force to set rx as slave»), и RX_CONF получает
