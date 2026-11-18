@@ -105,6 +105,9 @@ Wake-word по умолчанию выключен: станция работа�
 Host-стенды модулей (без платы и ESP-IDF): `firmware/test/`, запуск
 `tools/test-host.sh` — см. [firmware/test/README.md](firmware/test/README.md).
 
+Инструмент подготовки датасетов wake-word `tools/wake-lab` переехал из этого репозитория
+в отдельный: [`modules/kouki-tools-wake-lab`](../modules/kouki-tools-wake-lab).
+
 ## Документация
 
 - [docs/hardware.md](docs/hardware.md) — плата, пины, отличия ревизий.
