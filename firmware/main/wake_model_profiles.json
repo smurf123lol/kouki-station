@@ -1,18 +1,17 @@
 {
-  "model_version": "t131-t2_c05_no_iso_w20",
+  "model_version": "t132-t2_c03_no_iso_w15",
   "name": "ey_gin_two_stage",
   "arch_l1": "base",
   "decision_mode": "multiplicative",
   "weights_sha256": {
-    "l1": "c7198f6179a4caab29f89a223abf78e70886197cd58880463c3db556ae26f4a8",
-    "l2": "95cb9b1b1a231c18d7b39a2ae8f7b7f9d578cd06414aedaa3109433df6380444"
+    "l1": "828eb0b29358fc08303bfa02976cf50591734e9e458f983a2a2f6e7f3ca8fa2f",
+    "l2": "61c26d1df33718e2125b3a047e37ebe4a0730080765c91f84f70af37bbd5b67b"
   },
   "calibration_metrics": {
-    "zero_leak_auc_all": 0.9805,
-    "zero_leak_auc_confuser": 0.9382,
-    "zero_leak_auc_negative": 0.9960,
-    "new_telemetry_auc": 1.0000,
-    "heldout_bg_minutes": 90.5
+    "zero_leak_auc_all": 0.9619,
+    "zero_leak_auc_confuser": 0.9217,
+    "zero_leak_auc_negative": 0.9768,
+    "heldout_bg_minutes": 62.9
   },
   "profiles": {
     "1": {
@@ -25,10 +24,9 @@
       "l2_nom": 0.70,
       "combo_th": 0.65,
       "measured": {
-        "recall_val": 0.804,
-        "recall_new_tp": 1.000,
-        "neg_fpr": 0.0025,
-        "bg_fp_per_hour": 18.57
+        "recall_val": 0.812,
+        "neg_fpr": 0.0021,
+        "bg_fp_per_hour": 14.30
       }
     },
     "2": {
@@ -41,10 +39,9 @@
       "l2_nom": 0.80,
       "combo_th": 0.80,
       "measured": {
-        "recall_val": 0.730,
-        "recall_new_tp": 0.889,
-        "neg_fpr": 0.0025,
-        "bg_fp_per_hour": 9.95
+        "recall_val": 0.744,
+        "neg_fpr": 0.0022,
+        "bg_fp_per_hour": 7.63
       }
     },
     "3": {
@@ -57,11 +54,10 @@
       "l2_nom": 0.90,
       "combo_th": 0.90,
       "measured": {
-        "recall_val": 0.650,
-        "recall_new_tp": 0.889,
-        "conf_fpr": 0.065,
-        "neg_fpr": 0.0012,
-        "bg_fp_per_hour": 5.97
+        "recall_val": 0.665,
+        "conf_fpr": 0.048,
+        "neg_fpr": 0.0009,
+        "bg_fp_per_hour": 4.77
       }
     }
   }
