@@ -801,7 +801,7 @@ static void test_judge_l1_below_threshold()
 
     /* L1 заведомо ниже порога, L2 — заведомо выше: если бы судья звался, хит
      * был бы. Ноль хитов здесь доказывает, что до L2 дело не дошло. */
-    kouki::wake().host_set_judge_mock(true, kStandL1Threshold - 0.05f, 0.99f);
+    kouki::wake().host_set_judge_mock(true, 0.30f, 0.99f);
     kouki_test_log_clear();
     const std::vector<int16_t> pcm = make_loud(samples_for_steps(4), 3000);
     CHECK(feed_chunks(pcm) == 0, "хита нет: L1 не дотянул до порога");

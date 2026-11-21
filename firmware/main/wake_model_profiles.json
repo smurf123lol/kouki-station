@@ -1,17 +1,17 @@
 {
-  "model_version": "t164-burn_wgpu-dyn_k0.15",
+  "model_version": "t132-t2_c03_no_iso_w15",
   "name": "ey_gin_two_stage",
   "arch_l1": "base",
   "decision_mode": "multiplicative",
   "weights_sha256": {
-    "l1": "06074d554f7b7ede9cb4569eb8fd0855c57c3346eb9006e3b0b6010830befb03",
-    "l2": "63b31ce699aa3ee8fd3a57ee714a2f3a76b9085ae9b35858d92edbeeb9384877"
+    "l1": "828eb0b29358fc08303bfa02976cf50591734e9e458f983a2a2f6e7f3ca8fa2f",
+    "l2": "61c26d1df33718e2125b3a047e37ebe4a0730080765c91f84f70af37bbd5b67b"
   },
   "calibration_metrics": {
-    "zero_leak_auc_all": 0.8736,
-    "auc_l1": 0.8909,
-    "auc_l2": 0.8563,
-    "val_samples": 1240
+    "zero_leak_auc_all": 0.9619,
+    "zero_leak_auc_confuser": 0.9217,
+    "zero_leak_auc_negative": 0.9768,
+    "heldout_bg_minutes": 62.9
   },
   "profiles": {
     "1": {
@@ -20,46 +20,44 @@
       "description": "Высокая чувствительность — тихий голос и расстояние",
       "l1_invoke": 0.35,
       "l1_th": 0.35,
-      "l2_floor": 0.45,
-      "l2_nom": 0.6,
-      "combo_th": 0.2,
+      "l2_floor": 0.55,
+      "l2_nom": 0.70,
+      "combo_th": 0.65,
       "measured": {
-        "recall_val": 0.75,
-        "neg_fpr": 0.057,
-        "conf_fpr": 0.1771,
-        "total_fpr": 0.1073
+        "recall_val": 0.812,
+        "neg_fpr": 0.0021,
+        "bg_fp_per_hour": 14.30
       }
     },
     "2": {
       "id": "standard",
       "name": "Стандарт",
       "description": "Сбалансированная калибровка",
-      "l1_invoke": 0.45,
-      "l1_th": 0.45,
-      "l2_floor": 0.55,
-      "l2_nom": 0.65,
-      "combo_th": 0.2,
+      "l1_invoke": 0.40,
+      "l1_th": 0.40,
+      "l2_floor": 0.70,
+      "l2_nom": 0.80,
+      "combo_th": 0.80,
       "measured": {
-        "recall_val": 0.7253,
-        "neg_fpr": 0.0472,
-        "conf_fpr": 0.1553,
-        "total_fpr": 0.0925
+        "recall_val": 0.744,
+        "neg_fpr": 0.0022,
+        "bg_fp_per_hour": 7.63
       }
     },
     "3": {
       "id": "lowest_fpr",
       "name": "Строгий",
       "description": "Минимум ложных срабатываний (отсечение ТВ и шума)",
-      "l1_invoke": 0.25,
-      "l1_th": 0.25,
-      "l2_floor": 0.6,
-      "l2_nom": 0.65,
-      "combo_th": 0.55,
+      "l1_invoke": 0.45,
+      "l1_th": 0.45,
+      "l2_floor": 0.85,
+      "l2_nom": 0.90,
+      "combo_th": 0.90,
       "measured": {
-        "recall_val": 0.6648,
-        "neg_fpr": 0.0354,
-        "conf_fpr": 0.1417,
-        "total_fpr": 0.0799
+        "recall_val": 0.665,
+        "conf_fpr": 0.048,
+        "neg_fpr": 0.0009,
+        "bg_fp_per_hour": 4.77
       }
     }
   }
