@@ -12,6 +12,8 @@
 #include "app_wake.h"
 #include "esp_timer.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "esp_memory_utils.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 static const char *TAG = "kouki.fsm";
@@ -20,12 +22,6 @@ static const char *TAG = "kouki.fsm";
 namespace kouki::voice {
 
 #if defined(ESP_PLATFORM) && defined(CONFIG_KOUKI_SPEECH_ENABLED)
-struct SpeechWorkerArgs {
-    DoneState *self;
-    uint32_t gen;
-    uint32_t speech_gen;
-    char text[sizeof(kouki_voice_result_t::answer)];
-};
 
 static void trim_utf8_tail_speech(char *s) noexcept {
     if (!s || s[0] == '\0') return;
@@ -62,25 +58,105 @@ static void trim_utf8_tail_speech(char *s) noexcept {
     }
 }
 
-void DoneState::speech_worker_task(void *arg) {
-    auto *args = static_cast<SpeechWorkerArgs *>(arg);
-    DoneState *self = args ? args->self : nullptr;
-    const uint32_t gen = args ? args->gen : 0;
-    const uint32_t speech_gen = args ? args->speech_gen : 0;
-    bool ok = false;
-
-    if (args && args->text[0] != '\0' && self &&
-        self->m_speech_gen.load() == gen && !self->m_interrupted.load()) {
-        ok = (kouki_speech_play_gen(args->text, speech_gen) == ESP_OK);
+DoneState::~DoneState() {
+    m_stop_worker.store(true, std::memory_order_release);
+    if (m_task_handle) {
+        xTaskNotifyGive(m_task_handle);
     }
-    delete args;
+}
 
-    if (self && self->m_speech_gen.load() == gen) {
-        self->m_speech_ok = ok;
-        self->m_speech_finished = true;
+bool DoneState::init() {
+    return ensure_worker_started();
+}
+
+bool DoneState::ensure_worker_started() {
+    if (m_task_handle != nullptr) {
+        return true;
     }
+
+    constexpr size_t STACK_SIZE = 12288;
+    if (!m_task_stack) {
+        m_task_stack = static_cast<StackType_t *>(
+            heap_caps_malloc(STACK_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!m_task_stack) {
+            ESP_LOGW(TAG, "не удалось выделить стек fsm.speech в SPIRAM (%u байт), пробуем internal", (unsigned)STACK_SIZE);
+            m_task_stack = static_cast<StackType_t *>(
+                heap_caps_malloc(8192, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        }
+    }
+
+    if (m_task_stack) {
+        const size_t depth = esp_ptr_external_ram(m_task_stack) ? STACK_SIZE : 8192;
+        m_task_handle = xTaskCreateStaticPinnedToCore(
+            speech_worker_task_entry,
+            "fsm.speech",
+            depth,
+            this,
+            5,
+            m_task_stack,
+            &m_task_tcb,
+            0 // Core 0 (CONFIG_KOUKI_CORE_HTTP)
+        );
+        if (m_task_handle) {
+            ESP_LOGI(TAG, "статическая долгоживущая задача воспроизведения fsm.speech создана (стек %u в %s)",
+                     (unsigned)depth, esp_ptr_external_ram(m_task_stack) ? "SPIRAM" : "internal");
+            return true;
+        }
+    }
+
+    // Запасной динамический путь на случай сбоя статического создания
+    if (xTaskCreatePinnedToCore(speech_worker_task_entry, "fsm.speech", 8192, this, 5, &m_task_handle, 0) == pdPASS) {
+        ESP_LOGI(TAG, "динамическая задача воспроизведения fsm.speech создана");
+        return true;
+    }
+
+    m_task_handle = nullptr;
+    return false;
+}
+
+void DoneState::speech_worker_task_entry(void *arg) {
+    auto *self = static_cast<DoneState *>(arg);
+    if (self) {
+        self->speech_worker_loop();
+    }
+}
+
+void DoneState::speech_worker_loop() {
+    ESP_LOGI(TAG, "долгоживущая задача воспроизведения fsm.speech ожидает команд");
+    while (!m_stop_worker.load(std::memory_order_acquire)) {
+        uint32_t count = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (m_stop_worker.load(std::memory_order_acquire)) {
+            break;
+        }
+        if (count == 0) {
+            continue;
+        }
+
+        const uint32_t gen = m_req_gen;
+        const uint32_t speech_gen = m_req_speech_gen;
+        bool ok = false;
+
+        if (m_req_text[0] != '\0' && m_speech_gen.load(std::memory_order_acquire) == gen && !m_interrupted.load(std::memory_order_acquire)) {
+            ok = (kouki_speech_play_gen(m_req_text, speech_gen) == ESP_OK);
+        }
+
+        if (m_speech_gen.load(std::memory_order_acquire) == gen) {
+            m_speech_ok.store(ok, std::memory_order_release);
+            m_speech_finished.store(true, std::memory_order_release);
+        }
+    }
+    ESP_LOGI(TAG, "задача fsm.speech завершена");
     vTaskDelete(nullptr);
 }
+
+#else
+
+DoneState::~DoneState() = default;
+
+#ifdef ESP_PLATFORM
+bool DoneState::init() { return true; }
+#endif
+
 #endif
 
 void DoneState::on_enter(VoiceContext& ctx, const char* /*reason*/) {
@@ -102,25 +178,21 @@ void DoneState::on_enter(VoiceContext& ctx, const char* /*reason*/) {
 #if defined(CONFIG_KOUKI_SPEECH_ENABLED)
     if (ctx.result.answer[0] != '\0' && !kouki_config_is_silent()) {
         const uint32_t speech_gen = kouki_speech_reserve();
-        auto *args = new (std::nothrow) SpeechWorkerArgs{};
-        if (args) {
-            args->self = this;
-            args->gen = m_speech_gen.load();
-            args->speech_gen = speech_gen;
-            std::snprintf(args->text, sizeof(args->text), "%s", ctx.result.answer);
-            trim_utf8_tail_speech(args->text);
+        if (ensure_worker_started()) {
+            m_speech_started.store(true, std::memory_order_release);
+            m_speech_finished.store(false, std::memory_order_release);
+            m_speech_ok.store(false, std::memory_order_release);
 
-            m_speech_started = true;
-            m_speech_finished = false;
-            m_speech_ok = false;
+            m_req_gen = m_speech_gen.load(std::memory_order_acquire);
+            m_req_speech_gen = speech_gen;
+            std::snprintf(m_req_text, sizeof(m_req_text), "%s", ctx.result.answer);
+            trim_utf8_tail_speech(m_req_text);
 
-            if (xTaskCreate(speech_worker_task, "fsm.speech", 8192, args, 5, nullptr) != pdPASS) {
-                delete args;
-                m_speech_started = false;
-                m_speech_finished = true;
-            }
+            xTaskNotifyGive(m_task_handle);
         } else {
-            m_speech_finished = true;
+            ESP_LOGE(TAG, "не удалось запустить воркер fsm.speech");
+            m_speech_started.store(false, std::memory_order_release);
+            m_speech_finished.store(true, std::memory_order_release);
         }
     } else {
         m_speech_finished = true;

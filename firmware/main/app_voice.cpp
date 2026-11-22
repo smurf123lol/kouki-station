@@ -95,8 +95,9 @@ esp_err_t Voice::init(kouki_voice_event_cb_t cb, void *ctx)
         return ESP_ERR_NO_MEM;
     }
 
-    // Предварительно поднимаем долгоживущую задачу отправки (fsm.send) на Core 0
+    // Предварительно поднимаем долгоживущие задачи отправки и воспроизведения на Core 0
     m_sending_state.init();
+    m_done_state.init();
 
     if (m_wake.init() != ESP_OK) {
         ESP_LOGI(kTag, "wake-word деактивирован или недоступен, работаем по кнопке");
