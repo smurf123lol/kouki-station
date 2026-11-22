@@ -14,6 +14,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_http_client.h"
+#include "esp_memory_utils.h"
 static const char *TAG = "kouki.fsm.send";
 #endif
 
@@ -21,40 +22,106 @@ namespace kouki::voice {
 
 #ifdef ESP_PLATFORM
 
-struct SendWorkerCtx {
-    SendingState *state;
-    uint8_t *wav_buffer;
-    size_t post_len;
-    uint32_t gen;
-    uint32_t duration_ms;
-    bool dialogue_continue;
-};
+SendingState::~SendingState() {
+    m_stop_worker.store(true, std::memory_order_release);
+    if (m_task_handle) {
+        xTaskNotifyGive(m_task_handle);
+    }
+}
 
-void SendingState::send_worker_task(void *arg) {
-    auto *worker_ctx = static_cast<SendWorkerCtx *>(arg);
-    SendingState *self = worker_ctx ? worker_ctx->state : nullptr;
-    uint8_t *wav_buf = worker_ctx ? worker_ctx->wav_buffer : nullptr;
-    const size_t post_len = worker_ctx ? worker_ctx->post_len : 0;
-    const uint32_t gen = worker_ctx ? worker_ctx->gen : 0;
-    const uint32_t duration_ms = worker_ctx ? worker_ctx->duration_ms : 0;
-    const bool dialogue_continue = worker_ctx ? worker_ctx->dialogue_continue : false;
-    delete worker_ctx;
+bool SendingState::init() {
+    return ensure_worker_started();
+}
 
-    if (!self || self->m_gen.load(std::memory_order_acquire) != gen || self->m_cancelled.load(std::memory_order_acquire)) {
-        if (self && self->m_gen.load(std::memory_order_acquire) == gen) {
-            self->notify_complete(StateId::Idle);
+bool SendingState::ensure_worker_started() {
+    if (m_task_handle != nullptr) {
+        return true;
+    }
+
+    constexpr size_t STACK_SIZE = 12288;
+    if (!m_task_stack) {
+        m_task_stack = static_cast<StackType_t *>(
+            heap_caps_malloc(STACK_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!m_task_stack) {
+            ESP_LOGW(TAG, "не удалось выделить стек fsm.send в SPIRAM (%u байт), пробуем internal", (unsigned)STACK_SIZE);
+            m_task_stack = static_cast<StackType_t *>(
+                heap_caps_malloc(8192, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         }
-        vTaskDelete(nullptr);
+    }
+
+    if (m_task_stack) {
+        const size_t depth = esp_ptr_external_ram(m_task_stack) ? STACK_SIZE : 8192;
+        m_task_handle = xTaskCreateStaticPinnedToCore(
+            send_worker_task_entry,
+            "fsm.send",
+            depth,
+            this,
+            5,
+            m_task_stack,
+            &m_task_tcb,
+            0 // Core 0 (CONFIG_KOUKI_CORE_HTTP)
+        );
+        if (m_task_handle) {
+            ESP_LOGI(TAG, "статическая долгоживущая задача отправки fsm.send создана (стек %u в %s)",
+                     (unsigned)depth, esp_ptr_external_ram(m_task_stack) ? "SPIRAM" : "internal");
+            return true;
+        }
+    }
+
+    // Запасной динамический путь на случай сбоя статического создания
+    if (xTaskCreatePinnedToCore(send_worker_task_entry, "fsm.send", 8192, this, 5, &m_task_handle, 0) == pdPASS) {
+        ESP_LOGI(TAG, "динамическая задача отправки fsm.send создана");
+        return true;
+    }
+
+    m_task_handle = nullptr;
+    return false;
+}
+
+void SendingState::send_worker_task_entry(void *arg) {
+    auto *self = static_cast<SendingState *>(arg);
+    if (self) {
+        self->send_worker_loop();
+    }
+}
+
+void SendingState::send_worker_loop() {
+    ESP_LOGI(TAG, "долгоживущая задача отправки fsm.send ожидает команд");
+    while (!m_stop_worker.load(std::memory_order_acquire)) {
+        uint32_t count = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (m_stop_worker.load(std::memory_order_acquire)) {
+            break;
+        }
+        if (count == 0) {
+            continue;
+        }
+
+        const uint8_t *wav_buf = m_req_buf;
+        const size_t post_len = m_req_post_len;
+        const uint32_t gen = m_req_gen;
+        const uint32_t duration_ms = m_req_duration_ms;
+        const bool dialogue_continue = m_req_dialogue_continue;
+
+        do_send(wav_buf, post_len, gen, duration_ms, dialogue_continue);
+    }
+
+    vTaskDelete(nullptr);
+}
+
+void SendingState::do_send(const uint8_t *wav_buf, size_t post_len, uint32_t gen, uint32_t duration_ms, bool dialogue_continue) {
+    if (m_gen.load(std::memory_order_acquire) != gen || m_cancelled.load(std::memory_order_acquire)) {
+        if (m_gen.load(std::memory_order_acquire) == gen) {
+            notify_complete(StateId::Idle);
+        }
         return;
     }
 
     kouki_tone_play(KOUKI_TONE_STOP_SENDING);
 
-    if (self->m_gen.load(std::memory_order_acquire) != gen || self->m_cancelled.load(std::memory_order_acquire)) {
-        if (self->m_gen.load(std::memory_order_acquire) == gen) {
-            self->notify_complete(StateId::Idle);
+    if (m_gen.load(std::memory_order_acquire) != gen || m_cancelled.load(std::memory_order_acquire)) {
+        if (m_gen.load(std::memory_order_acquire) == gen) {
+            notify_complete(StateId::Idle);
         }
-        vTaskDelete(nullptr);
         return;
     }
 
@@ -65,12 +132,11 @@ void SendingState::send_worker_task(void *arg) {
         ESP_LOGW(TAG, "отправка отменена: Wi-Fi не подключён");
         std::strncpy(local_res.error, "Нет сети", sizeof(local_res.error) - 1);
         local_res.error[sizeof(local_res.error) - 1] = '\0';
-        if (self->m_gen.load(std::memory_order_acquire) == gen && !self->m_cancelled.load(std::memory_order_acquire)) {
-            self->m_worker_result = local_res;
-            self->m_has_worker_result.store(true, std::memory_order_release);
-            self->notify_complete(StateId::Error);
+        if (m_gen.load(std::memory_order_acquire) == gen && !m_cancelled.load(std::memory_order_acquire)) {
+            m_worker_result = local_res;
+            m_has_worker_result.store(true, std::memory_order_release);
+            notify_complete(StateId::Error);
         }
-        vTaskDelete(nullptr);
         return;
     }
 
@@ -96,12 +162,11 @@ void SendingState::send_worker_task(void *arg) {
     if (err != ESP_OK || !client) {
         std::strncpy(local_res.error, "Ошибка создания HTTP клиента", sizeof(local_res.error) - 1);
         local_res.error[sizeof(local_res.error) - 1] = '\0';
-        if (self->m_gen.load(std::memory_order_acquire) == gen && !self->m_cancelled.load(std::memory_order_acquire)) {
-            self->m_worker_result = local_res;
-            self->m_has_worker_result.store(true, std::memory_order_release);
-            self->notify_complete(StateId::Error);
+        if (m_gen.load(std::memory_order_acquire) == gen && !m_cancelled.load(std::memory_order_acquire)) {
+            m_worker_result = local_res;
+            m_has_worker_result.store(true, std::memory_order_release);
+            notify_complete(StateId::Error);
         }
-        vTaskDelete(nullptr);
         return;
     }
 
@@ -116,12 +181,11 @@ void SendingState::send_worker_task(void *arg) {
     if (err != ESP_OK) {
         kouki_http_diagnose_error(client, url, err, local_res.error, sizeof(local_res.error));
         esp_http_client_cleanup(client);
-        if (self->m_gen.load(std::memory_order_acquire) == gen && !self->m_cancelled.load(std::memory_order_acquire)) {
-            self->m_worker_result = local_res;
-            self->m_has_worker_result.store(true, std::memory_order_release);
-            self->notify_complete(StateId::Error);
+        if (m_gen.load(std::memory_order_acquire) == gen && !m_cancelled.load(std::memory_order_acquire)) {
+            m_worker_result = local_res;
+            m_has_worker_result.store(true, std::memory_order_release);
+            notify_complete(StateId::Error);
         }
-        vTaskDelete(nullptr);
         return;
     }
 
@@ -129,13 +193,12 @@ void SendingState::send_worker_task(void *arg) {
     size_t sent = 0;
     bool write_failed = false;
     while (sent < post_len) {
-        if (self->m_gen.load(std::memory_order_acquire) != gen || self->m_cancelled.load(std::memory_order_acquire)) {
+        if (m_gen.load(std::memory_order_acquire) != gen || m_cancelled.load(std::memory_order_acquire)) {
             esp_http_client_close(client);
             esp_http_client_cleanup(client);
-            if (self->m_gen.load(std::memory_order_acquire) == gen) {
-                self->notify_complete(StateId::Idle);
+            if (m_gen.load(std::memory_order_acquire) == gen) {
+                notify_complete(StateId::Idle);
             }
-            vTaskDelete(nullptr);
             return;
         }
         const size_t left = post_len - sent;
@@ -152,12 +215,11 @@ void SendingState::send_worker_task(void *arg) {
         kouki_http_diagnose_error(client, url, ESP_FAIL, local_res.error, sizeof(local_res.error));
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
-        if (self->m_gen.load(std::memory_order_acquire) == gen && !self->m_cancelled.load(std::memory_order_acquire)) {
-            self->m_worker_result = local_res;
-            self->m_has_worker_result.store(true, std::memory_order_release);
-            self->notify_complete(StateId::Error);
+        if (m_gen.load(std::memory_order_acquire) == gen && !m_cancelled.load(std::memory_order_acquire)) {
+            m_worker_result = local_res;
+            m_has_worker_result.store(true, std::memory_order_release);
+            notify_complete(StateId::Error);
         }
-        vTaskDelete(nullptr);
         return;
     }
 
@@ -165,13 +227,12 @@ void SendingState::send_worker_task(void *arg) {
     int64_t hdr_len = -1;
     int hdr_wait_ms = 0;
     while (true) {
-        if (self->m_gen.load(std::memory_order_acquire) != gen || self->m_cancelled.load(std::memory_order_acquire)) {
+        if (m_gen.load(std::memory_order_acquire) != gen || m_cancelled.load(std::memory_order_acquire)) {
             esp_http_client_close(client);
             esp_http_client_cleanup(client);
-            if (self->m_gen.load(std::memory_order_acquire) == gen) {
-                self->notify_complete(StateId::Idle);
+            if (m_gen.load(std::memory_order_acquire) == gen) {
+                notify_complete(StateId::Idle);
             }
-            vTaskDelete(nullptr);
             return;
         }
         hdr_len = esp_http_client_fetch_headers(client);
@@ -207,14 +268,13 @@ void SendingState::send_worker_task(void *arg) {
     char devnull[64];
 
     while (true) {
-        if (self->m_gen.load(std::memory_order_acquire) != gen || self->m_cancelled.load(std::memory_order_acquire)) {
+        if (m_gen.load(std::memory_order_acquire) != gen || m_cancelled.load(std::memory_order_acquire)) {
             if (response) std::free(response);
             esp_http_client_close(client);
             esp_http_client_cleanup(client);
-            if (self->m_gen.load(std::memory_order_acquire) == gen) {
-                self->notify_complete(StateId::Idle);
+            if (m_gen.load(std::memory_order_acquire) == gen) {
+                notify_complete(StateId::Idle);
             }
-            vTaskDelete(nullptr);
             return;
         }
 
@@ -249,12 +309,11 @@ void SendingState::send_worker_task(void *arg) {
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
 
-    if (self->m_gen.load(std::memory_order_acquire) != gen || self->m_cancelled.load(std::memory_order_acquire)) {
+    if (m_gen.load(std::memory_order_acquire) != gen || m_cancelled.load(std::memory_order_acquire)) {
         if (response) std::free(response);
-        if (self->m_gen.load(std::memory_order_acquire) == gen) {
-            self->notify_complete(StateId::Idle);
+        if (m_gen.load(std::memory_order_acquire) == gen) {
+            notify_complete(StateId::Idle);
         }
-        vTaskDelete(nullptr);
         return;
     }
 
@@ -266,9 +325,9 @@ void SendingState::send_worker_task(void *arg) {
             local_res.error[sizeof(local_res.error) - 1] = '\0';
         }
         ESP_LOGW(TAG, "Ошибка HTTP (%d, read_err=%d): %s", status, read_err, response ? response : "");
-        self->m_worker_result = local_res;
-        self->m_has_worker_result.store(true, std::memory_order_release);
-        self->notify_complete(StateId::Error);
+        m_worker_result = local_res;
+        m_has_worker_result.store(true, std::memory_order_release);
+        notify_complete(StateId::Error);
     } else {
         kouki_ota_mark_server_communicated();
 
@@ -279,18 +338,22 @@ void SendingState::send_worker_task(void *arg) {
             local_res.error[sizeof(local_res.error) - 1] = '\0';
         }
 
-        self->m_worker_result = local_res;
-        self->m_has_worker_result.store(true, std::memory_order_release);
+        m_worker_result = local_res;
+        m_has_worker_result.store(true, std::memory_order_release);
         if (local_res.error[0] != '\0') {
-            self->notify_complete(StateId::Error);
+            notify_complete(StateId::Error);
         } else {
-            self->notify_complete(StateId::Done);
+            notify_complete(StateId::Done);
         }
     }
 
     if (response) std::free(response);
-    vTaskDelete(nullptr);
 }
+
+#else
+
+SendingState::~SendingState() = default;
+
 #endif
 
 void SendingState::on_enter(VoiceContext& ctx, const char* /*reason*/) {
@@ -318,21 +381,21 @@ void SendingState::on_enter(VoiceContext& ctx, const char* /*reason*/) {
     const bool dialogue_continue = ctx.dialogue_continue;
     ctx.dialogue_continue = false;
 
-    auto *worker_ctx = new (std::nothrow) SendWorkerCtx{
-        this,
-        ctx.buffer,
-        post_len,
-        gen,
-        ctx.result.duration_ms,
-        dialogue_continue
-    };
-    if (!worker_ctx || xTaskCreate(send_worker_task, "fsm.send", 8192, worker_ctx, 5, &m_task_handle) != pdPASS) {
-        delete worker_ctx;
+    if (!ensure_worker_started()) {
         std::strncpy(ctx.result.error, "Не удалось запустить отправку", sizeof(ctx.result.error) - 1);
         ctx.result.error[sizeof(ctx.result.error) - 1] = '\0';
         ESP_LOGE(TAG, "не удалось создать задачу отправки (heap?)");
         notify_complete(StateId::Error);
+        return;
     }
+
+    m_req_buf = ctx.buffer;
+    m_req_post_len = post_len;
+    m_req_gen = gen;
+    m_req_duration_ms = ctx.result.duration_ms;
+    m_req_dialogue_continue = dialogue_continue;
+
+    xTaskNotifyGive(m_task_handle);
 #else
     (void)gen;
     if (!ctx.is_loud_enough(120)) {
