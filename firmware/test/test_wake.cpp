@@ -476,9 +476,9 @@ static void test_fixture_threshold()
          *   - профиль 3 (Строгий, порог 0.90) отклоняет.
          */
         CHECK(kouki_config_set_wake_profile(2) == ESP_OK, "профиль 2 (Стандарт) принят");
-        kouki::wake().host_set_judge_mock(true, 0.90f, 0.75f);
+        kouki::wake().host_set_judge_mock(true, 0.60f, 0.48f);
         const int std_hits = feed_chunks(make_loud(samples_for_steps(6), 3000));
-        CHECK(std_hits == 0, "профиль 2 (Стандарт) отклоняет кандидата с l1*l2=0.675");
+        CHECK(std_hits == 0, "профиль 2 (Стандарт) отклоняет кандидата с l1=0.60, l2=0.48");
 
         CHECK(kouki_config_set_wake_profile(1) == ESP_OK, "профиль 1 (Recall) принят");
         wake_mock_advance_us(10500 * 1000);
@@ -845,9 +845,9 @@ static void test_judge_threshold_from_nvs()
         const char *why;
     };
     const Case cases[] = {
-        {1, "пороги l1 0.35, l2 0.70, combo 0.65", "профиль 1 (Recall)"},
-        {2, "пороги l1 0.40, l2 0.80, combo 0.80", "профиль 2 (Стандарт)"},
-        {3, "пороги l1 0.45, l2 0.90, combo 0.90", "профиль 3 (Строгий)"},
+        {1, "пороги l1 0.30, l2 0.60, combo 0.25", "профиль 1 (Recall)"},
+        {2, "пороги l1 0.40, l2 0.65, combo 0.30", "профиль 2 (Стандарт)"},
+        {3, "пороги l1 0.30, l2 0.50, combo 0.55", "профиль 3 (Строгий)"},
     };
 
     for (const Case &c : cases) {
@@ -1160,7 +1160,7 @@ static void test_nvs_mode_fallback()
         reset_all(true, 65, 2, 55);
         kouki_test_log_clear();
         CHECK(kouki_wake_init() == ESP_OK, "init -> ESP_OK");
-        CHECK(kouki_test_log_contains("wake: режим nvs -> multiplicative (combo 0.55, floor 0.70)"),
+        CHECK(kouki_test_log_contains("wake: режим nvs -> multiplicative (combo 0.55, floor 0.55)"),
               "NVS 2 даёт режим multiplicative с combo 0.55");
         CHECK(kouki::wake().decision_config().mode == WAKE_DECISION_MULTIPLICATIVE, "эффективная мода = mult");
     }
@@ -1452,9 +1452,9 @@ static void test_telemetry_pool()
     CHECK(id_reattach == id1, "повторный триггер во время захвата возвращает активный id1");
     CHECK(slot0->header.l1_prob == 0.90f, "более высокий l1_prob обновляет активный слот");
 
-    // 3. Дозапись аудиопотока (post-roll 12000 сэмплов = 3 чанка по 4000)
+    // 3. Дозапись аудиопотока (post-roll 20000 сэмплов = 5 чанков по 4000)
     std::vector<int16_t> audio_chunk(4000, 100);
-    for (int chunk = 0; chunk < 2; ++chunk) {
+    for (int chunk = 0; chunk < 4; ++chunk) {
         pool.push_audio(audio_chunk.data(), audio_chunk.size());
         CHECK(slot0->state == kouki::WakeTelemetrySlotState::CAPTURING, "до окончания post-roll слот всё ещё CAPTURING");
     }
@@ -1466,7 +1466,7 @@ static void test_telemetry_pool()
           slot0->pcm[kouki::kWakeTelemetryTotalSamples - 1] == 100,
           "post-roll данные записаны корректно");
 
-    // 3б. Cooldown после завершения захвата (< 1500 мс): новый слот не создаётся, счётчик инкрементируется
+    // 3б. Cooldown после завершения захвата (< 700 мс): новый слот не создаётся, счётчик инкрементируется
     uint64_t id_cool = pool.on_l1_trigger(1500, 0.90f, kouki::WAKE_TRIGGER_TYPE_L1_ONLY,
                                           preroll.data(), preroll.size());
     CHECK(id_cool == id1, "cooldown возвращает last_created_sample_id");
@@ -1525,6 +1525,15 @@ static void test_telemetry_pool()
     kouki_wake_telemetry_pool_t *wpool = kouki_wake_get_telemetry_pool();
     CHECK(wpool != nullptr, "kouki_wake_get_telemetry_pool возвращает не null");
     CHECK(wpool->is_initialized(), "пул в Wake инициализирован при wake_init");
+
+    // Проверяем clear_preroll(true): незавершённый CAPTURING-слот дозакрывается в READY с тишиной в хвосте, pre-roll очищается
+    wpool->push_audio(preroll.data(), preroll.size());
+    uint64_t id_abort = wpool->on_l1_trigger(70000, 0.85f, kouki::WAKE_TRIGGER_TYPE_L1_ONLY, nullptr, 0);
+    CHECK(id_abort != 0 && wpool->active_sample_id() == id_abort, "активный слот открыт до reset");
+    kouki_wake_reset();
+    CHECK(wpool->active_sample_id() == 0, "kouki_wake_reset закрывает незавершённый захват");
+    CHECK(wpool->ready_count() == 1, "закрытый при reset слот сохранён в READY (не потерян для L2)");
+
     kouki_wake_deinit();
     CHECK(!wpool->is_initialized(), "пул освобожден при wake_deinit");
 }

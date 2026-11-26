@@ -87,7 +87,7 @@ BUILD_DIR=_scratch/build-master tools/flash-linux.sh -p /dev/ttyACM0
 - Временные файлы — только вне репозитория (в воркспейсе это `_scratch`).
 - `firmware/dependencies.lock` держим в репозитории и не игнорируем: без него версии
   `lvgl`/`esp-sr` «уплывают» между сборками (сейчас в `.gitignore` он лишний — известная
-  проблема, см. `notes-updated/Ревью/Ревью кода.md`).
+  проблема, см. `../kouki-knowledge/docs/notes/reviews/Ревью кода.md`).
 
 ## Что обновлять вместе с прошивкой
 
@@ -95,7 +95,7 @@ BUILD_DIR=_scratch/build-master tools/flash-linux.sh -p /dev/ttyACM0
 2. `docs/protocol.md` — если меняется запрос/ответ сервера.
 3. `docs/build.md` — если поменялся способ сборки или нашлась новая грабля.
 4. `docs/decisions.md` — ADR: что решили, какую цену заплатили.
-5. Заметки воркспейса: `notes-updated/Станция/Станция Kouki.md`, статус в `notes-updated/Задачи Kouki.md`.
+5. Банк знаний: `../kouki-knowledge/docs/notes/station/Станция Kouki.md`, статус в Vikunja и `../kouki-knowledge/docs/process/roadmap.md`.
 
 ## Чего делать нельзя
 

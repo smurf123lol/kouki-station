@@ -167,11 +167,37 @@ void WakeTelemetryPool::reset()
     if (m_slots) {
         std::memset(m_slots, 0, sizeof(WakeTelemetrySlot) * kWakeTelemetrySlotCount);
     }
+    m_preroll_write = 0;
+    m_preroll_count = 0;
     m_active_slot = -1;
     m_last_trigger_ms = 0;
     m_last_created_sample_id = 0;
     m_has_triggered = false;
     m_pending_overflow_flags = 0;
+
+    unlock();
+}
+
+void WakeTelemetryPool::clear_preroll(bool abort_active_capture)
+{
+    if (!lock()) {
+        return;
+    }
+
+    m_preroll_write = 0;
+    m_preroll_count = 0;
+    if (abort_active_capture && m_slots && m_active_slot >= 0) {
+        WakeTelemetrySlot &s = m_slots[m_active_slot];
+        if (s.state == WakeTelemetrySlotState::CAPTURING) {
+            if (s.write_offset < kWakeTelemetryTotalSamples) {
+                std::memset(s.pcm + s.write_offset, 0,
+                            (kWakeTelemetryTotalSamples - s.write_offset) * sizeof(int16_t));
+            }
+            s.write_offset = kWakeTelemetryTotalSamples;
+            s.state = WakeTelemetrySlotState::READY;
+        }
+        m_active_slot = -1;
+    }
 
     unlock();
 }

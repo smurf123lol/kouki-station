@@ -89,11 +89,11 @@ private:
     static esp_err_t http_event_entry(esp_http_client_event_t *evt);
 
     /**
-     * Забирает WAV с сервера по чанкам в буфер PSRAM; проверяет отмену
-     * поколением между каждым этапом HTTP и между чанками чтения.
+     * Забирает WAV с сервера по чанкам в общий буфер SPIRAM (T167); проверяет
+     * отмену поколением между каждым этапом HTTP и между чанками чтения.
      */
-    esp_err_t fetch_wav(const char *body, size_t body_len, uint32_t gen, uint8_t **out_buf,
-                        size_t *out_len);
+    esp_err_t fetch_wav(const char *body, size_t body_len, uint32_t gen, uint8_t *buf,
+                        size_t buf_cap, size_t *out_len);
 
     /** Одна фраза: POST /api/speech, разбор WAV, воспроизведение чанками. */
     esp_err_t play_single_phrase(const char *phrase, size_t phrase_len, uint32_t gen,

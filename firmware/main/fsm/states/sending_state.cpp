@@ -1,5 +1,6 @@
 #include "sending_state.hpp"
 #include "fsm/voice_response_parser.hpp"
+#include "app_shared_audio_buffer.hpp"
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -422,6 +423,7 @@ void SendingState::on_interrupt(VoiceContext& /*ctx*/, const char* reason) {
         return;
     }
     m_cancelled = true;
+    shared_voice_buffer().release(AudioBufferPhase::Recording);
 #ifndef ESP_PLATFORM
     notify_complete(StateId::Idle);
 #endif
@@ -429,6 +431,7 @@ void SendingState::on_interrupt(VoiceContext& /*ctx*/, const char* reason) {
 
 void SendingState::on_exit(VoiceContext& /*ctx*/) {
     m_in_progress = false;
+    shared_voice_buffer().release(AudioBufferPhase::Recording);
 }
 
 void SendingState::notify_complete(StateId result_state) noexcept {

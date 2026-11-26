@@ -151,22 +151,33 @@ run "app_vad.cpp" "$CXX" -std=c++17 -Wall -Wextra -I"$MAIN" -c "$MAIN/app_vad.cp
 run "app_time.cpp" "$CXX" -std=c++17 -Wall -Wextra -I"$MAIN" -c "$MAIN/app_time.cpp" -o "$OBJ_DIR/app_time.o"
 run "app_history.cpp" "$CXX" -std=c++17 -Wall -Wextra -I"$MAIN" -c "$MAIN/app_history.cpp" -o "$OBJ_DIR/app_history.o"
 run "app_power.cpp" "$CXX" -std=c++17 -Wall -Wextra -I"$MAIN" -c "$MAIN/app_power.cpp" -o "$OBJ_DIR/app_power.o"
+run "app_shared_audio_buffer.cpp" "$CXX" -std=c++17 -Wall -Wextra -pthread -I"$MAIN" -c "$MAIN/app_shared_audio_buffer.cpp" -o "$OBJ_DIR/app_shared_audio_buffer.o"
+
+echo "=== t167: SharedVoiceAudioBuffer ==="
+run "t167 build" "$CXX" -std=c++17 -Wall -Wextra -pthread \
+    -I"$MAIN" \
+    "$TEST/test_shared_audio_buffer.cpp" \
+    "$OBJ_DIR/app_shared_audio_buffer.o" \
+    -o "$OBJ_DIR/test_shared_audio_bin"
+run "t167 run" "$OBJ_DIR/test_shared_audio_bin"
 
 echo "=== t111: C++ Voice FSM Suite ==="
-run "t111 build" "$CXX" -std=c++17 -Wall -Wextra \
+run "t111 build" "$CXX" -std=c++17 -Wall -Wextra -pthread \
     -I"$MAIN" -I"$MAIN/fsm" -I"$CJSON_DIR" \
     "$TEST/test_fsm.cpp" \
     "${FSM_CPP[@]}" \
     "$OBJ_DIR/app_history.o" "$OBJ_DIR/app_time.o" "$OBJ_DIR/app_vad.o" "$OBJ_DIR/cJSON.o" \
+    "$OBJ_DIR/app_shared_audio_buffer.o" \
     -o "$OBJ_DIR/test_fsm_bin"
 run "t111 run" "$OBJ_DIR/test_fsm_bin"
 
 echo "=== t114: Platform Behavior ==="
-run "t114 build" "$CXX" -std=c++17 -Wall -Wextra \
+run "t114 build" "$CXX" -std=c++17 -Wall -Wextra -pthread \
     -I"$MAIN" -I"$MAIN/fsm" -I"$CJSON_DIR" \
     "$TEST/test_platform_behavior.cpp" \
     "${FSM_CPP[@]}" \
     "$OBJ_DIR/app_history.o" "$OBJ_DIR/app_time.o" "$OBJ_DIR/app_power.o" "$OBJ_DIR/app_vad.o" "$OBJ_DIR/cJSON.o" \
+    "$OBJ_DIR/app_shared_audio_buffer.o" \
     -lm \
     -o "$OBJ_DIR/test_platform_bin"
 run "t114 run" "$OBJ_DIR/test_platform_bin"
@@ -225,7 +236,7 @@ run "speech build" "$CXX" -std=c++17 -Wall -Wextra -pthread -DKOUKI_TEST_LOG_CAP
     "$SPEECH/speech_factories.cpp" \
     "$OBJ_DIR/test_speech_host.o" "$OBJ_DIR/speech_stubs.o" \
     "$OBJ_DIR/nvs_mock.o" "$OBJ_DIR/mbedtls_mock.o" "$OBJ_DIR/config_stubs.o" "$OBJ_DIR/root_pem.o" \
-    "$OBJ_DIR/cJSON.o" "$OBJ_DIR/log_capture.o" \
+    "$OBJ_DIR/cJSON.o" "$OBJ_DIR/log_capture.o" "$OBJ_DIR/app_shared_audio_buffer.o" \
     -pthread \
     -o "$OBJ_DIR/test_speech_bin"
 run "speech run" "$OBJ_DIR/test_speech_bin"
@@ -240,7 +251,7 @@ run "speech class build" "$CXX" -std=c++17 -Wall -Wextra -pthread \
     "$SPEECH/speech_factories.cpp" \
     "$OBJ_DIR/speech_stubs.o" \
     "$OBJ_DIR/nvs_mock.o" "$OBJ_DIR/mbedtls_mock.o" "$OBJ_DIR/config_stubs.o" "$OBJ_DIR/root_pem.o" \
-    "$OBJ_DIR/cJSON.o" \
+    "$OBJ_DIR/cJSON.o" "$OBJ_DIR/app_shared_audio_buffer.o" \
     -pthread \
     -o "$OBJ_DIR/test_speech_class_bin"
 run "speech class run" "$OBJ_DIR/test_speech_class_bin"
@@ -251,7 +262,7 @@ run "modules build" "$CXX" -std=c++17 -Wall -Wextra \
     "$TEST/test_time_history_power.cpp" \
     "${FSM_CPP[@]}" \
     "$OBJ_DIR/app_history.o" "$OBJ_DIR/app_time.o" "$OBJ_DIR/app_power.o" \
-    "$OBJ_DIR/app_vad.o" "$OBJ_DIR/cJSON.o" \
+    "$OBJ_DIR/app_vad.o" "$OBJ_DIR/cJSON.o" "$OBJ_DIR/app_shared_audio_buffer.o" \
     -lm \
     -o "$OBJ_DIR/test_modules_bin"
 run "modules run" "$OBJ_DIR/test_modules_bin"
@@ -467,7 +478,7 @@ run "voice build" "$CXX" -std=c++17 -Wall -Wextra \
     "$OBJ_DIR/app_history.o" "$OBJ_DIR/app_time.o" "$OBJ_DIR/app_power.o" \
     "$OBJ_DIR/wake_mock.o" "$OBJ_DIR/http_mock.o" \
     "$OBJ_DIR/nvs_mock.o" "$OBJ_DIR/mbedtls_mock.o" "$OBJ_DIR/config_stubs.o" "$OBJ_DIR/root_pem.o" \
-    "$OBJ_DIR/cJSON.o" \
+    "$OBJ_DIR/cJSON.o" "$OBJ_DIR/app_shared_audio_buffer.o" \
     -lm \
     -o "$OBJ_DIR/test_voice_bin"
 run "voice run" "$OBJ_DIR/test_voice_bin"

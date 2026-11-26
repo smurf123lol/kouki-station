@@ -122,6 +122,7 @@ extern "C" void kouki_speech_abort(void)
 #include "app_audio_out.hpp"
 #include "app_config.hpp"
 #include "app_tone.hpp"
+#include "app_shared_audio_buffer.hpp"
 #include "cJSON.h"
 #include "esp_board_init.h"
 #include "esp_heap_caps.h"
@@ -210,6 +211,7 @@ void Speech::abort()
                                                                      std::memory_order_relaxed)) {
     }
     kouki_audio_out_abort();
+    shared_voice_buffer().force_idle();
 }
 
 // ------------------------------------------------------------- WAV/разбор ---
@@ -311,12 +313,16 @@ esp_err_t Speech::http_event_entry(esp_http_client_event_t *evt)
 }
 
 /*
- * Забирает WAV с сервера по чанкам в буфер PSRAM. Возвращает длину тела в *out_len.
+ * Забирает WAV с сервера по чанкам в общий буфер SPIRAM (T167). Возвращает длину тела в *out_len.
  * Проверяет abort поколением между каждым этапом HTTP и между чанками чтения.
  */
-esp_err_t Speech::fetch_wav(const char *body, size_t body_len, uint32_t gen, uint8_t **out_buf,
-                            size_t *out_len)
+esp_err_t Speech::fetch_wav(const char *body, size_t body_len, uint32_t gen, uint8_t *buf,
+                            size_t buf_cap, size_t *out_len)
 {
+    if (buf == nullptr || buf_cap == 0 || out_len == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
     if (is_gen_aborted(gen)) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -468,24 +474,12 @@ esp_err_t Speech::fetch_wav(const char *body, size_t body_len, uint32_t gen, uin
     }
 
     size_t read_cap = kReadCap;
-    size_t alloc_cap = kBufCap;
     if (hdr_len > 0) {
         read_cap = (size_t)hdr_len;
-        alloc_cap = read_cap * 2u + 64u;
-        if (alloc_cap < 4096u) {
-            alloc_cap = 4096u;
-        }
-        if (alloc_cap > kBufCap) {
-            alloc_cap = kBufCap;
-        }
     }
-
-    uint8_t *buf = static_cast<uint8_t *>(heap_caps_malloc(alloc_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (buf == nullptr) {
-        ESP_LOGE(TAG, "нет памяти под WAV (%u байт)", (unsigned)alloc_cap);
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
-        return ESP_ERR_NO_MEM;
+    /* Для разворота моно в стерео требуется x2 места в буфере. */
+    if (read_cap * 2u > buf_cap) {
+        read_cap = buf_cap / 2u;
     }
 
     size_t len = 0;
@@ -541,21 +535,17 @@ esp_err_t Speech::fetch_wav(const char *body, size_t body_len, uint32_t gen, uin
     esp_http_client_cleanup(client);
 
     if (aborted) {
-        free(buf);
         return ESP_ERR_INVALID_STATE;
     }
     if (read_err) {
-        free(buf);
         return ESP_ERR_INVALID_RESPONSE;
     }
     if (overflow || len == 0) {
         ESP_LOGW(TAG, "сервер прислал пустое или слишком большое тело (%u байт%s)",
                  (unsigned)len, overflow ? ", обрезано" : "");
-        free(buf);
         return ESP_ERR_INVALID_RESPONSE;
     }
 
-    *out_buf = buf;
     *out_len = len;
     return ESP_OK;
 }
@@ -660,9 +650,16 @@ esp_err_t Speech::play_single_phrase(const char *phrase, size_t phrase_len, uint
         return ESP_ERR_NO_MEM;
     }
 
-    uint8_t *wav = nullptr;
+    auto playback_guard = shared_voice_buffer().acquire_scoped(AudioBufferPhase::Playback, 100);
+    if (!playback_guard) {
+        ESP_LOGW(TAG, "не удалось захватить аудио-буфер под воспроизведение (фаза занята)");
+        cJSON_free(body);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    uint8_t *wav = playback_guard.data();
     size_t wav_len = 0;
-    const esp_err_t fetch_err = fetch_wav(body, strlen(body), gen, &wav, &wav_len);
+    const esp_err_t fetch_err = fetch_wav(body, strlen(body), gen, wav, playback_guard.capacity(), &wav_len);
     cJSON_free(body);
 
     if (fetch_err != ESP_OK) {
@@ -671,13 +668,11 @@ esp_err_t Speech::play_single_phrase(const char *phrase, size_t phrase_len, uint
     }
 
     if (is_gen_aborted(gen)) {
-        free(wav);
         return ESP_ERR_INVALID_STATE;
     }
 
     if (kouki_voice_get_state() == KOUKI_VOICE_RECORDING || kouki_voice_get_state() == KOUKI_VOICE_SENDING) {
         ESP_LOGI(TAG, "после загрузки речи началась запись — прерываю");
-        free(wav);
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -686,7 +681,6 @@ esp_err_t Speech::play_single_phrase(const char *phrase, size_t phrase_len, uint
     if (err != ESP_OK || info.sample_rate != 16000) {
         ESP_LOGW(TAG, "неверный формат ответа WAV (err=%s, %u Гц)", esp_err_to_name(err),
                  (unsigned)info.sample_rate);
-        free(wav);
         return err != ESP_OK ? err : ESP_ERR_NOT_SUPPORTED;
     }
 
@@ -739,7 +733,6 @@ esp_err_t Speech::play_single_phrase(const char *phrase, size_t phrase_len, uint
         }
     }
 
-    free(wav);
     return err;
 }
 

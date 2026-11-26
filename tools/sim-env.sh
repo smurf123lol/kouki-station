@@ -29,10 +29,10 @@ fi
 export SIM_WORKSPACE SIM_REPO_ROOT
 
 # --- Что и чем запускать ---------------------------------------------------
-# esp32sim 0.3.0 (собран из _scratch/esp32sim, git 6275250).
-export SIM_BIN="${SIM_BIN:-$SIM_WORKSPACE/_scratch/esp32sim/target/release/esp32sim}"
+# esp32sim 0.3.0 (собран из _tools/esp32sim, git 6275250).
+export SIM_BIN="${SIM_BIN:-$SIM_WORKSPACE/_tools/esp32sim/target/release/esp32sim}"
 # ROM загрузчика ESP32-S3 rev0 — без него эмулятор не стартует.
-export SIM_ROM="${SIM_ROM:-$SIM_WORKSPACE/_scratch/esp-tools/tools/esp-rom-elfs/20241011/esp32s3_rev0_rom.elf}"
+export SIM_ROM="${SIM_ROM:-$SIM_WORKSPACE/_tools/esp-tools/tools/esp-rom-elfs/20241011/esp32s3_rev0_rom.elf}"
 # waveshare-lcd185c = железо станции (ST77916 360x360, CST816S, ES8311/ES7210).
 export SIM_BOARD="${SIM_BOARD:-waveshare-lcd185c}"
 
@@ -62,8 +62,8 @@ export SIM_SCENARIOS="${SIM_SCENARIOS:-$SIM_REPO_ROOT/sim/scenarios}"
 export KOUKI_SIM_NVS="${KOUKI_SIM_NVS:-$SIM_OUT_ROOT/nvs/net.bin}"
 export SIM_NVS_CSV="${SIM_NVS_CSV:-$SIM_REPO_ROOT/sim/nvs/net.csv}"
 # Генератор NVS из ESP-IDF 5.5.1 (тот же python, что у idf.py).
-export SIM_NVS_PY="${SIM_NVS_PY:-$SIM_WORKSPACE/_scratch/esp-tools/python_env/idf5.5_py3.14_env/bin/python}"
-export SIM_NVS_GEN="${SIM_NVS_GEN:-$SIM_WORKSPACE/_scratch/esp-idf/components/nvs_flash/nvs_partition_generator/nvs_partition_gen.py}"
+export SIM_NVS_PY="${SIM_NVS_PY:-$SIM_WORKSPACE/_tools/esp-tools/python_env/idf5.5_py3.14_env/bin/python}"
+export SIM_NVS_GEN="${SIM_NVS_GEN:-$SIM_WORKSPACE/_tools/esp-idf/components/nvs_flash/nvs_partition_generator/nvs_partition_gen.py}"
 
 # Размер раздела nvs из partitions.csv станции: 0x6000.
 export SIM_NVS_SIZE="${SIM_NVS_SIZE:-0x6000}"

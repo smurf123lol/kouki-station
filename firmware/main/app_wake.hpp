@@ -160,10 +160,8 @@ public:
     /** Применяет пороги из профиля чувствительности (1 - Recall, 2 - Standard, 3 - Lowest FPR). */
     void apply_profile(uint8_t profile);
 
-    /** Дописывает микрофонный поток в телеметрию активного кандидата. */
-    void feed_audio(const int16_t *mono, size_t count) {
-        m_telemetry.feed_audio(mono, count);
-    }
+    /** Дописывает микрофонный поток в телеметрию активного кандидата (с учётом mute). */
+    void feed_audio(const int16_t *mono, size_t count);
 
     /** @brief Телеметрия сэмплов wake-word (T131). */
     WakeTelemetry &telemetry() { return m_telemetry; }

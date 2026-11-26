@@ -22,6 +22,7 @@
 #include "app_config.hpp"
 #include "app_vad.hpp"
 #include "app_wake.hpp"
+#include "app_shared_audio_buffer.hpp"
 
 #ifdef ESP_PLATFORM
 #include "esp_check.h"
@@ -61,17 +62,18 @@ esp_err_t Voice::init(kouki_voice_event_cb_t cb, void *ctx)
 #ifdef ESP_PLATFORM
     m_capacity_bytes = static_cast<size_t>(CONFIG_KOUKI_MAX_RECORD_S) *
                        kouki::voice::SAMPLE_RATE * kouki::voice::BYTES_PER_SAMPLE;
-    m_buf = static_cast<uint8_t *>(heap_caps_malloc(kouki::voice::WAV_HEADER_SIZE + m_capacity_bytes,
-                                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (m_buf == nullptr) {
-        ESP_LOGE(kTag, "не хватило PSRAM под %u байт записи",
-                 static_cast<unsigned>(kouki::voice::WAV_HEADER_SIZE + m_capacity_bytes));
-        return ESP_ERR_NO_MEM;
-    }
 #else
     m_capacity_bytes = 15 * kouki::voice::SAMPLE_RATE * kouki::voice::BYTES_PER_SAMPLE;
-    m_buf = static_cast<uint8_t *>(std::malloc(kouki::voice::WAV_HEADER_SIZE + m_capacity_bytes));
 #endif
+
+    if (!shared_voice_buffer().init()) {
+#ifdef ESP_PLATFORM
+        ESP_LOGE(kTag, "не хватило PSRAM под %u байт записи",
+                 static_cast<unsigned>(kouki::voice::WAV_HEADER_SIZE + m_capacity_bytes));
+#endif
+        return ESP_ERR_NO_MEM;
+    }
+    m_buf = shared_voice_buffer().data();
 
     // Регистрируем состояния в менеджере
     m_manager.register_state(&m_idle_state);

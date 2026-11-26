@@ -250,25 +250,25 @@ static void test_response_buffer_bounds(void)
 {
     const int16_t samples[] = {1, 2, 3, 4};
 
-    // Маленький Content-Length: alloc_cap зажимается снизу до 4096.
+    // T167: Динамические аллокации PSRAM при приеме ответа устранены.
+    // Маленький Content-Length: ответ успешно принимается в единый буфер и проигрывается.
     fake_speech_reset();
     fake_http_set_samples(samples, 4);
     g_http_hdr_len_override_set = 1;
     g_http_hdr_len_override = 52;  /* ровно WAV на 4 сэмпла */
     CHECK(kouki_speech_play("маленький ответ") == ESP_OK, "короткий ответ проигран");
-    CHECK(g_last_alloc_size == 4096,
-          "аллокация под маленький ответ зажата снизу 4096 байт");
+    CHECK(g_large_alloc_calls == 0,
+          "T167: динамические аллокации в куче отсутствуют во время воспроизведения");
 
-    // Content-Length у верхней границы kReadCap: alloc_cap = 2*len+64 больше
-    // kBufCap, поэтому зажимается ровно до kBufCap (2457600), а не 2457664.
+    // Content-Length у верхней границы kReadCap: ответ успешно проигрывается в буфере 2.4 МБ.
     fake_speech_reset();
     fake_http_set_samples(samples, 4);
     g_http_hdr_len_override_set = 1;
     g_http_hdr_len_override = (int64_t)(1200u * 1024u);
     g_http_read_chunk_cap = 4096;
     CHECK(kouki_speech_play("ответ у границы") == ESP_OK, "ответ у границы прочитан");
-    CHECK(g_last_alloc_size == (long)(2u * 1200u * 1024u),
-          "аллокация зажата сверху kBufCap = 2*kReadCap");
+    CHECK(g_large_alloc_calls == 0,
+          "T167: единый буфер вмещает 2.4 МБ без повторных аллокаций");
 
     // Тело больше kReadCap по Content-Length — отказ без чтения и без PSRAM.
     fake_speech_reset();

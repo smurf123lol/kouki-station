@@ -1,5 +1,6 @@
 #include "recording_state.hpp"
 #include "app_vad.h"
+#include "app_shared_audio_buffer.hpp"
 #include <cstring>
 #include <cstdlib>
 
@@ -33,6 +34,7 @@ constexpr size_t TRIM_AFTER_MS = 400;
 } // namespace
 
 void RecordingState::on_enter(VoiceContext& ctx, const char* /*reason*/) {
+    shared_voice_buffer().acquire(AudioBufferPhase::Recording, 50);
     ctx.reset_recording();
     ctx.result = {};
     m_followup_speech_confirmed = false;
@@ -359,6 +361,7 @@ void RecordingState::on_interrupt(VoiceContext& ctx, const char* reason) {
         ctx.stop_requested = true;
     } else if (std::strcmp(reason, "cancel") == 0) {
         ctx.cancel_requested = true;
+        shared_voice_buffer().release(AudioBufferPhase::Recording);
     }
 }
 
@@ -367,6 +370,10 @@ void RecordingState::on_exit(VoiceContext& ctx) {
     ctx.speech_detected = false;
     ctx.silence_chunks = 0;
     ctx.followup_silence_chunks = 0;
+
+    if (ctx.sample_bytes == 0 || ctx.cancel_requested) {
+        shared_voice_buffer().release(AudioBufferPhase::Recording);
+    }
 
     if (ctx.sample_bytes > 0 && !ctx.cancel_requested) {
         /* Обрезка по границам речи: убираем длинные паузы/тишину в начале и

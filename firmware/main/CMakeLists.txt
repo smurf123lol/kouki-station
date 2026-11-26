@@ -30,6 +30,7 @@ idf_component_register(
         "./app_tone.cpp"
         "./app_audio_out.cpp"
         "./app_speech.cpp"
+        "./app_shared_audio_buffer.cpp"
         "./app_ota.cpp"
         "./app_time.cpp"
         "./app_power.cpp"

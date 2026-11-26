@@ -1,1 +1,0 @@
-/srv/kouki-workspace/_scratch/esp-idf/components/mbedtls/mbedtls/library/error.c

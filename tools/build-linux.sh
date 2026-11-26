@@ -30,8 +30,8 @@ else
 fi
 FIRMWARE="$REPO_ROOT/firmware"
 
-IDF_PATH="${IDF_PATH:-$WORKSPACE/_scratch/esp-idf}"
-IDF_TOOLS_PATH="${IDF_TOOLS_PATH:-$WORKSPACE/_scratch/esp-tools}"
+IDF_PATH="${IDF_PATH:-$WORKSPACE/_tools/esp-idf}"
+IDF_TOOLS_PATH="${IDF_TOOLS_PATH:-$WORKSPACE/_tools/esp-tools}"
 BUILD_DIR="${BUILD_DIR:-}"
 USE_SECRET=0
 CLEAN=0
@@ -103,7 +103,7 @@ BUILD_DIR="${BUILD_DIR:-$WORKSPACE/_scratch/build-$TARGET}"
 
 # Кэш менеджера компонентов и ccache — в воркспейс, а не в $HOME: домашний
 # каталог на сервере общий с другими задачами и его не хочется засорять.
-export IDF_COMPONENT_CACHE_PATH="${IDF_COMPONENT_CACHE_PATH:-$WORKSPACE/_scratch/idf-component-cache}"
+export IDF_COMPONENT_CACHE_PATH="${IDF_COMPONENT_CACHE_PATH:-$WORKSPACE/_tools/idf-component-cache}"
 export IDF_COMPONENT_STORAGE_PATH="${IDF_COMPONENT_STORAGE_PATH:-$WORKSPACE/_scratch/idf-component-data}"
 export CCACHE_DIR="${CCACHE_DIR:-$WORKSPACE/_scratch/ccache}"
 mkdir -p "$IDF_COMPONENT_CACHE_PATH" "$IDF_COMPONENT_STORAGE_PATH" "$CCACHE_DIR"

@@ -21,12 +21,12 @@ class Http;
 
 
 constexpr uint32_t kWakeTelemetrySampleRateHz = 16000;
-constexpr size_t kWakeTelemetryPreRollSamples = 20000;   // 1250 ms @ 16 kHz
-constexpr size_t kWakeTelemetryPostRollSamples = 12000;  // 750 ms @ 16 kHz
-constexpr size_t kWakeTelemetryTotalSamples = kWakeTelemetryPreRollSamples + kWakeTelemetryPostRollSamples; // 32000 (2.0 s)
-constexpr size_t kWakeTelemetryPcmBytesPerSlot = kWakeTelemetryTotalSamples * sizeof(int16_t); // 64000 bytes
+constexpr size_t kWakeTelemetryPreRollSamples = 16000;   // 1000 ms @ 16 kHz
+constexpr size_t kWakeTelemetryPostRollSamples = 20000;  // 1250 ms @ 16 kHz
+constexpr size_t kWakeTelemetryTotalSamples = kWakeTelemetryPreRollSamples + kWakeTelemetryPostRollSamples; // 36000 (2.25 s)
+constexpr size_t kWakeTelemetryPcmBytesPerSlot = kWakeTelemetryTotalSamples * sizeof(int16_t); // 72000 bytes
 constexpr size_t kWakeTelemetrySlotCount = 24;
-constexpr uint64_t kWakeTelemetryCooldownMs = 1500;
+constexpr uint64_t kWakeTelemetryCooldownMs = 700;
 
 enum class WakeTelemetrySlotState : uint8_t {
     FREE = 0,
@@ -129,6 +129,11 @@ public:
      * @brief Очищает все слоты и сбрасывает счетчики (для тестов/сброса).
      */
     void reset();
+
+    /**
+     * @brief Сбрасывает кольцевой буфер предзаписи и (опционально) отменяет незавершённый захват.
+     */
+    void clear_preroll(bool abort_active_capture = false);
 
     /**
      * @brief Статистика для диагностики и тестов.
@@ -234,6 +239,7 @@ public:
     bool init();
     void deinit();
     void reset();
+    void clear_preroll(bool abort_active_capture = false) { m_pool.clear_preroll(abort_active_capture); }
 
     /** Дописывает микрофонный поток в активный захватываемый слот. */
     void feed_audio(const int16_t *samples, size_t count);

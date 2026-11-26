@@ -272,27 +272,27 @@ void Wake::apply_profile(uint8_t profile)
     m_active_profile = profile;
     m_decision_cfg.mode = WAKE_DECISION_MULTIPLICATIVE;
     switch (profile) {
-        case 1: // Recall (тихий голос, дистанция): Rec 80.4%, BG 18.57 FP/h
-            m_decision_cfg.th_l1_invoke = 0.35f;
-            m_decision_cfg.th_l1_nom = 0.35f;
-            m_decision_cfg.th_l2_floor = 0.55f;
-            m_decision_cfg.th_l2_nom = 0.70f;
-            m_decision_cfg.combo_threshold = 0.65f;
+        case 1: // Recall (тихий голос, дистанция): Rec 74.85%, total_fpr 9.48%
+            m_decision_cfg.th_l1_invoke = 0.30f;
+            m_decision_cfg.th_l1_nom = 0.30f;
+            m_decision_cfg.th_l2_floor = 0.45f;
+            m_decision_cfg.th_l2_nom = 0.60f;
+            m_decision_cfg.combo_threshold = 0.25f;
             break;
-        case 3: // Lowest FPR (строгий, защита от ТВ): Rec 65.0%, BG 5.97 FP/h
-            m_decision_cfg.th_l1_invoke = 0.45f;
-            m_decision_cfg.th_l1_nom = 0.45f;
-            m_decision_cfg.th_l2_floor = 0.85f;
-            m_decision_cfg.th_l2_nom = 0.90f;
-            m_decision_cfg.combo_threshold = 0.90f;
+        case 3: // Lowest FPR (строгий, защита от ТВ): Rec 68.05%, total_fpr 5.83%
+            m_decision_cfg.th_l1_invoke = 0.30f;
+            m_decision_cfg.th_l1_nom = 0.30f;
+            m_decision_cfg.th_l2_floor = 0.45f;
+            m_decision_cfg.th_l2_nom = 0.50f;
+            m_decision_cfg.combo_threshold = 0.55f;
             break;
-        case 2: // Standard (сбалансированный): Rec 73.0%, BG 9.95 FP/h
+        case 2: // Standard (сбалансированный): Rec 72.19%, total_fpr 7.73%
         default:
             m_decision_cfg.th_l1_invoke = 0.40f;
             m_decision_cfg.th_l1_nom = 0.40f;
-            m_decision_cfg.th_l2_floor = 0.70f;
-            m_decision_cfg.th_l2_nom = 0.80f;
-            m_decision_cfg.combo_threshold = 0.80f;
+            m_decision_cfg.th_l2_floor = 0.55f;
+            m_decision_cfg.th_l2_nom = 0.65f;
+            m_decision_cfg.combo_threshold = 0.30f;
             break;
     }
     m_telemetry.set_thresholds(m_decision_cfg.th_l1_invoke, m_decision_cfg.combo_threshold);
@@ -672,6 +672,7 @@ void Wake::reset()
 {
     const bool locked = lock_state();
     reset_locked();
+    m_telemetry.clear_preroll(true);
     if (locked) {
         unlock_state();
     }
@@ -716,7 +717,16 @@ void Wake::preroll_clear()
     }
     m_preroll_len = 0;
     m_preroll_write = 0;
+    m_telemetry.clear_preroll(false);
     unlock_state();
+}
+
+void Wake::feed_audio(const int16_t *mono, size_t count)
+{
+    if (esp_timer_get_time() < m_mute_until_us.load(std::memory_order_acquire)) {
+        return;
+    }
+    m_telemetry.feed_audio(mono, count);
 }
 
 void Wake::process_frame()

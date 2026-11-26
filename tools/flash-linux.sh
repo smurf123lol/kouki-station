@@ -31,8 +31,8 @@ else
 fi
 FIRMWARE="$REPO_ROOT/firmware"
 
-IDF_PATH="${IDF_PATH:-$WORKSPACE/_scratch/esp-idf}"
-IDF_TOOLS_PATH="${IDF_TOOLS_PATH:-$WORKSPACE/_scratch/esp-tools}"
+IDF_PATH="${IDF_PATH:-$WORKSPACE/_tools/esp-idf}"
+IDF_TOOLS_PATH="${IDF_TOOLS_PATH:-$WORKSPACE/_tools/esp-tools}"
 PORT="/dev/ttyACM0"
 BAUD=460800
 MONITOR=0
@@ -88,7 +88,7 @@ TARGET="$(sed -n 's/^CONFIG_IDF_TARGET="\(.*\)"/\1/p' "$FIRMWARE/sdkconfig.defau
 BUILD_DIR="${BUILD_DIR:-$WORKSPACE/_scratch/build-${TARGET:-esp32s3}}"
 [ -f "$BUILD_DIR/kouki_station.bin" ] || die "нет сборки в $BUILD_DIR — сначала tools/build-linux.sh"
 
-export IDF_COMPONENT_CACHE_PATH="${IDF_COMPONENT_CACHE_PATH:-$WORKSPACE/_scratch/idf-component-cache}"
+export IDF_COMPONENT_CACHE_PATH="${IDF_COMPONENT_CACHE_PATH:-$WORKSPACE/_tools/idf-component-cache}"
 export IDF_COMPONENT_STORAGE_PATH="${IDF_COMPONENT_STORAGE_PATH:-$WORKSPACE/_scratch/idf-component-data}"
 export CCACHE_DIR="${CCACHE_DIR:-$WORKSPACE/_scratch/ccache}"
 export IDF_PATH IDF_TOOLS_PATH
